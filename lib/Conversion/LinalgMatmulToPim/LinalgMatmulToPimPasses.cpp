@@ -387,7 +387,9 @@ struct LinalgMatmulToPimCandidatePass
         pim::AccumType::UNKNOWN, pim::WritebackMode::UNKNOWN,
         /*alignment=*/0, /*group_m=*/0, /*batch_count=*/1);
 
-    builder.create<pim::MatmulOp>(loc, fullA, fullB, fullC, M, N, K, plan);
+    // Capture pimOp so we can use it to anchor Step 6 to the function body
+    // block (NOT to the nested scf.for block where linalg.matmul lives).
+    auto pimOp = builder.create<pim::MatmulOp>(loc, fullA, fullB, fullC, M, N, K, plan);
 
     LLVM_DEBUG(llvm::dbgs()
                << "[linalg-matmul-to-pim-candidate] " << func.getName()
@@ -395,20 +397,47 @@ struct LinalgMatmulToPimCandidatePass
                << " bk=" << bk << ")\n");
 
     // ----------------------------------------------------------------
-    // Step 6: intentionally keep the linalg.matmul in the IR.
+    // Step 6: remove ALL ops after pim.matmul in the *function* body and
+    //         replace with a bare func::ReturnOp.
     //
-    // Erasing it while the linalg.generic accumulation op still holds a
-    // reference to the matmul's tensor result causes a use-after-free that
-    // manifests as SIGSEGV inside --canonicalize's verifier
-    // (hasPureTensorSemantics iterates freed operand Values).
+    // pim.matmul is inserted at the start of func.getBody().front() by the
+    // builder above.  The original tensor-semantic path — arith constants,
+    // the scf.for K-tile loop (which contains linalg.matmul in its body),
+    // linalg.generic accumulation, fptosi/sitofp casts, and the final
+    // bufferization.materialize_in_destination — all live AFTER pimOp in
+    // the function body block.  That path uses a zero-initialised accumulator
+    // once linalg.matmul is gone, so leaving it alive causes
+    // bufferization.materialize_in_destination to overwrite the correct PIM
+    // result with zeros.
     //
-    // With the matmul intact the execution model is:
-    //   • pim.matmul  – computes the full M×N result into fullC (c_ptr)
-    //   • original for-loop – runs for pid_m=0, pid_n=0 (grid overridden to
-    //     (1,1,1)); computes the first BM×BN tile and tl.stores it to
-    //     c_ptr[0:BM, 0:BN] — identical to the pim.matmul result there.
-    // Final c_ptr is correct everywhere.
+    // IMPORTANT: linalg.matmul lives inside the scf.for *nested* region, so
+    // matmul->getBlock() is the scf.for body block, not the function body.
+    // We must anchor to pimOp->getBlock() (= function body) to avoid
+    // inserting func::ReturnOp into a nested block, which is invalid.
+    //
+    // Strategy:
+    //   1. Collect all ops strictly after pimOp in the function body block.
+    //   2. Append a new func::ReturnOp at the end of that block.
+    //   3. Erase the collected ops in reverse order (consumers before
+    //      producers).  Erasing scf.for recursively erases linalg.matmul.
     // ----------------------------------------------------------------
+    Block *funcBlock = pimOp->getBlock();
+
+    // Collect every op that follows pimOp (i.e. the entire original body).
+    SmallVector<Operation *, 16> toErase;
+    for (auto it = std::next(pimOp->getIterator()); it != funcBlock->end(); ++it)
+      toErase.push_back(&*it);
+
+    // Append a new void return at the end of the function block.
+    // (Do this before erasing so funcBlock->end() is still valid.)
+    {
+      OpBuilder retBuilder(funcBlock, funcBlock->end());
+      retBuilder.create<func::ReturnOp>(loc);
+    }
+
+    // Erase in reverse: consumers are always erased before their producers.
+    for (Operation *op : llvm::reverse(toErase))
+      op->erase();
   }
 };
 } // namespace

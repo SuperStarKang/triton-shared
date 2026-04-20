@@ -1,17 +1,31 @@
 """
-PIM autotune: automatically sweeps active_dpus for each (M, N, K, BM, BK, BN)
-combination and caches the result.
+PIM offline profiling tool — generates the disk LUT used by get_pim_mm_configs().
+
+Role
+----
+This module is an **offline / fallback utility**, not the primary autotune path.
+The canonical autotune path is @triton.autotune + PIMNativeAutotuner
+(pim_autotuner.py), which benchmarks each (BLOCK_M, BLOCK_N, BLOCK_K, ACTIVE_DPUS)
+config directly and caches the winner via Triton's standard mechanism.
+
+Use this module when you want to pre-profile a set of GEMM shapes offline and
+build a performance LUT that seeds get_pim_mm_configs() with warm-start configs:
+
+    from triton_shared.backend.pim_autotune import get_best_active_dpus
+    # (call from a standalone profiling script, not from the kernel)
+    best = get_best_active_dpus(m, n, k, bm, bk, bn, ndpu, ...)
+
+The resulting JSON files in $TRITON_CACHE_DIR/pim_autotune/ are then read by
+get_pim_mm_configs(). When a LUT exists, runtime picks the globally best
+(BM, BN, BK, ACTIVE_DPUS) from that LUT and skips online autotune. When no LUT
+exists, runtime falls back to the normal Triton autotune path.
 
 Cache key  : (M, N, K)
 Cache value: per (BM, BK, BN) tile config → best_active_dpus + all candidate records
 Disk path  : $TRITON_CACHE_DIR/pim_autotune/M{m}_N{n}_K{k}.json
-
-Flow inside _launch_pim():
-  1. First call for (M,N,K,BM,BK,BN) → sweep runs, result cached
-  2. Subsequent calls            → in-memory hit, no sweep
-  3. New process, same sizes     → disk cache hit, no sweep
 """
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -25,7 +39,7 @@ _cache: dict = {}
 _best_config_lut: dict = {}
 
 _SWEEP_WARMUP = 1
-_SWEEP_REPEAT = 3
+_SWEEP_REPEAT = 2
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +57,15 @@ def _cache_file(m: int, n: int, k: int) -> Path:
     return _cache_dir() / f"M{m}_N{n}_K{k}.json"
 
 
+def _is_power_of_two(v: int) -> bool:
+    return v > 0 and (v & (v - 1)) == 0
+
+
+def _is_triton_compatible_tile(bm: int, bn: int, bk: int) -> bool:
+    # gemm_autotune.py uses tl.arange(0, BLOCK_*) so all BLOCK_* must be powers of 2.
+    return _is_power_of_two(bm) and _is_power_of_two(bn) and _is_power_of_two(bk)
+
+
 def _load_disk_cache(m: int, n: int, k: int) -> dict:
     p = _cache_file(m, n, k)
     if p.exists():
@@ -58,6 +81,72 @@ def _save_disk_cache(m: int, n: int, k: int, data: dict) -> None:
     p = _cache_file(m, n, k)
     with open(p, "w") as f:
         json.dump(data, f, indent=2)
+
+
+def _load_profile_module():
+    repo_root = Path(__file__).resolve().parents[2]
+    profile_path = repo_root / "pgemm" / "profiling" / "profile_pim_lut.py"
+    spec = importlib.util.spec_from_file_location("pgemm_profile_pim_lut", profile_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load profiler module from {profile_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ensure_lut_cache(m: int, n: int, k: int, ndpu: int, reset_model: bool = False) -> None:
+    """Generate the offline LUT on demand when it is missing.
+
+    Runtime policy for the PIM target:
+      - If LUT exists: reuse it and skip online autotuning.
+      - If LUT does not exist: run the PGEMM profiler once, write the LUT, then
+        select the globally best config from that LUT.
+    """
+    if _cache_file(m, n, k).exists():
+        return
+
+    profiler = _load_profile_module()
+    dpu_binary = os.getenv(
+        "TRITON_PIM_DPU_BINARY",
+        str(Path(__file__).resolve().parents[2] / "pgemm" / "dpu" / "gemm_dpu_triton"),
+    )
+    lib_path = os.getenv(
+        "TRITON_PIM_LIB",
+        str(Path(__file__).resolve().parents[2] / "pgemm" / "lib" / "libPGEMM.so"),
+    )
+    os.environ.setdefault("TRITON_PIM_LIB", lib_path)
+    os.environ.setdefault("TRITON_PIM_DPU_BINARY", dpu_binary)
+
+    alloc_ndpu = profiler._probe_allocatable_dpus(ndpu, os.environ["TRITON_PIM_DPU_BINARY"])
+    if alloc_ndpu <= 0:
+        raise RuntimeError("failed to allocate any DPUs for on-demand LUT profiling")
+    if alloc_ndpu < ndpu:
+        print(
+            f"[PIM LUT] requested ndpu={ndpu}, but only {alloc_ndpu} DPUs were allocatable; "
+            "capping profiling budget",
+            flush=True,
+        )
+        ndpu = alloc_ndpu
+
+    print(
+        f"[PIM LUT] cache miss for M={m} N={n} K={k}; generating LUT on demand",
+        flush=True,
+    )
+    if reset_model:
+        print("[PIM LUT] reset_model is ignored; runtime schedule model was removed",
+              flush=True)
+
+    tiles = profiler._generate_tile_candidates(
+        m, n, k,
+        profiler.COARSE_BM_VALUES,
+        profiler.COARSE_BN_VALUES,
+        profiler.COARSE_BK_VALUES,
+    )
+    profiler._profile_shape(
+        m, n, k, tiles, ndpu, os.environ["TRITON_PIM_DPU_BINARY"],
+        refine=True,
+        topk=profiler.DEFAULT_TOPK,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +176,10 @@ def _sweep(m, n, k, bm, bk, bn, ndpu, transb, schedule_policy, dpu_binary,
 
     Returns (best_active_dpus, candidate_records).
     """
-    from . import pim_runtime
+    try:
+        from . import pim_runtime
+    except ImportError:
+        import pim_runtime  # type: ignore[no-redef]
 
     total_tiles = grid_m * grid_n
     candidates = _dpu_candidates(ndpu, total_tiles)
@@ -98,9 +190,9 @@ def _sweep(m, n, k, bm, bk, bn, ndpu, transb, schedule_policy, dpu_binary,
         for _ in range(_SWEEP_WARMUP):
             pim_runtime.pim_launch(
                 a_ptr, b_ptr, c_ptr, m, k, n, bm, bk, bn,
-                ndpu, transb, schedule_policy, dpu_binary,
+                dpu_binary,
                 grid_m=grid_m, grid_n=grid_n,
-                forced_active_dpus=active_dpus,
+                active_dpus=active_dpus,
             )
 
         # measure
@@ -109,9 +201,9 @@ def _sweep(m, n, k, bm, bk, bn, ndpu, transb, schedule_policy, dpu_binary,
         for _ in range(_SWEEP_REPEAT):
             last_stats = pim_runtime.pim_launch(
                 a_ptr, b_ptr, c_ptr, m, k, n, bm, bk, bn,
-                ndpu, transb, schedule_policy, dpu_binary,
+                dpu_binary,
                 grid_m=grid_m, grid_n=grid_n,
-                forced_active_dpus=active_dpus,
+                active_dpus=active_dpus,
             )
             times.append(last_stats.total_ms)
 
@@ -131,6 +223,7 @@ def _sweep(m, n, k, bm, bk, bn, ndpu, transb, schedule_policy, dpu_binary,
         })
 
     best = min(records, key=lambda r: r["total_ms"])
+
     return best["active_dpus"], records
 
 
@@ -184,8 +277,8 @@ def get_best_config_lut(m: int, n: int, k: int, ndpu: int):
     """Return the globally best (bm, bn, bk, active_dpus) from disk cache.
 
     Reads the per-(M,N,K) cache file produced by previous sweep runs and finds
-    the (BM, BN, BK, active_dpus) combination with the lowest total_ms,
-    subject to active_dpus <= ndpu.
+    the Triton-compatible (BM, BN, BK, active_dpus) combination with the
+    lowest total_ms, subject to active_dpus <= ndpu.
 
     Also pre-populates _cache for every tile config found so that subsequent
     get_best_active_dpus() calls inside _launch_pim() are instant hits.
@@ -208,6 +301,8 @@ def get_best_config_lut(m: int, n: int, k: int, ndpu: int):
         try:
             bm, bk, bn = int(parts[0]), int(parts[1]), int(parts[2])
         except ValueError:
+            continue
+        if not _is_triton_compatible_tile(bm, bn, bk):
             continue
 
         candidates = tile_data.get("candidates", [])

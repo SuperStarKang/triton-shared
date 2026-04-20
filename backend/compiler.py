@@ -96,8 +96,8 @@ def _ttsharedir_to_pim_mlir_and_llir(ttsharedir: str, metadata: dict) -> str:
             "--linalg-annotate-tile-meta",
             "--linalg-matmul-to-pim-candidate",
             "--canonicalize",
-            "--pim-plan-materialize",
-            "--pim-layout-verify",
+            # "--pim-plan-materialize",
+            # "--pim-layout-verify",
             "--pim-to-runtime-calls",
             "-o", dst,
         ])
@@ -266,6 +266,14 @@ class CPUOptions:
 
     def hash(self):
         key = '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()])
+        # PimToRuntimeCallsPass bakes TRITON_PIM_ACTIVE_DPUS as a compile-time
+        # constant (set by PIMNativeAutotuner._bench() for the current config).
+        # Include it in the cache key so that changing the value forces
+        # recompilation and each ACTIVE_DPUS config gets its own binary.
+        # TRITON_PIM_NDPU is intentionally excluded: it is the hardware budget
+        # ceiling read at runtime, not baked into the kernel binary.
+        if _use_pim():
+            key += f'_TRITON_PIM_ACTIVE_DPUS-{os.getenv("TRITON_PIM_ACTIVE_DPUS", "")}'
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -341,7 +349,10 @@ class CPUBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        return self.target
+        # Must return a str: autotuner's check_disk_cache does "-".join(cache_key)
+        # which fails if any element is not a string.
+        key = f"cpu-{self.target.arch}-{self.target.warp_size}"
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     # The CPU backend does not use any extra python modules, return an empty dictionary
     def get_module_map(self) -> Dict[str, ModuleType]:

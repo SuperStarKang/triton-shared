@@ -163,14 +163,26 @@ struct PimToRuntimeCallsPass
       if (tlEnv && *tlEnv) hwTasklets = (int32_t)atoi(tlEnv);
       Value tasklets = cI32(hwTasklets);
 
-      // active_dpus: TRITON_PIM_NDPU env var > plan value > 2560.
-      // Read at opt-run time (subprocess inherits caller's env).
-      // PGEMM clamps internally to min(active_dpus, total_tiles), so passing
-      // the physical DPU count maximally utilises hardware for any matrix size.
-      const char* ndpuEnv = getenv("TRITON_PIM_NDPU");
-      int32_t hwDpus = (ndpuEnv && *ndpuEnv) ? (int32_t)atoi(ndpuEnv)
-                                              : plan.getActiveDpus();
-      if (hwDpus <= 0) hwDpus = 2560;
+      // active_dpus priority:
+      //   1. TRITON_PIM_ACTIVE_DPUS — set by PIMNativeAutotuner._bench() for the
+      //      current config being benchmarked.  This is the only env var baked as
+      //      a compile-time constant; compiler.py's hash includes it so the cache
+      //      is invalidated when it changes.
+      //   2. plan.active_dpus — explicit value from the MLIR plan attribute.
+      //   3. 0 — pass through as-is when no concrete value was provided.
+      //
+      // TRITON_PIM_NDPU is intentionally NOT used here.  It bounds the compile-
+      // time/autotune search space rather than the runtime dispatch itself.
+      const char* activeDpuEnv = getenv("TRITON_PIM_ACTIVE_DPUS");
+      int32_t hwDpus;
+      if (activeDpuEnv && *activeDpuEnv) {
+        hwDpus = (int32_t)atoi(activeDpuEnv);
+        if (hwDpus < 0) hwDpus = 0;
+      } else if (plan.getActiveDpus() > 0) {
+        hwDpus = plan.getActiveDpus();
+      } else {
+        hwDpus = 0;
+      }
       Value activeDpus = cI32(hwDpus);
       Value kernelVar  = cI32(static_cast<int32_t>(plan.getKernelVariant()));
       Value packFmt    = cI32(static_cast<int32_t>(plan.getPackFormat()));
