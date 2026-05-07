@@ -179,18 +179,22 @@ def _best_timing_from_rounds(rounds: Optional[list], best_config: Config):
 
 
 def _binary_signature() -> Dict[str, Any]:
-    repo_root = Path(__file__).resolve().parents[2]
+    pgemm_root = _default_upmem_pgemm_root()
     return {
         "device_binary": _path_signature(os.getenv(
             "TRITON_PIM_DPU_BINARY",
-            str(repo_root / "pgemm" / "dpu" / "gemm_dpu_triton"),
+            str(pgemm_root / "dpu" / "gemm_dpu_triton"),
         )),
         "host_library": _path_signature(os.getenv(
             "TRITON_PIM_LIB",
-            str(repo_root / "pgemm" / "lib" / "libPGEMM.so"),
+            str(pgemm_root / "lib" / "libPGEMM.so"),
         )),
-        "lut_profile": _path_signature(str(repo_root / "pgemm" / "profiling" / "profile_pim_lut.py")),
+        "lut_profile": _path_signature(str(pgemm_root / "profiling" / "profile_pim_lut.py")),
     }
+
+
+def _default_upmem_pgemm_root() -> Path:
+    return Path(__file__).resolve().parents[1] / "vendors" / "upmem" / "pgemm"
 
 
 def _cache_file(shape: Dict[str, int]) -> Path:
@@ -212,6 +216,7 @@ def _load_payload(path: Path) -> Dict[str, Any]:
 def _planner_signature() -> Dict[str, Any]:
     triton_shared_root = Path(__file__).resolve().parents[1]
     default_script = triton_shared_root / "tools" / "pim_llm_planner" / "openai_pim_planner.py"
+    vendor_root = os.getenv("TRITON_PIM_VENDOR_ROOT", "")
     return {
         "enabled": os.getenv("TRITON_PIM_LLM_PLANNER", ""),
         "cmd": os.getenv("TRITON_PIM_LLM_PLANNER_CMD", ""),
@@ -219,6 +224,15 @@ def _planner_signature() -> Dict[str, Any]:
         "rounds": os.getenv("TRITON_PIM_LLM_ROUNDS", "3"),
         "topk": os.getenv("TRITON_PIM_LLM_TOPK", "8"),
         "target_metric": os.getenv("TRITON_PIM_LLM_TARGET_METRIC", "latency_ms"),
+        "lut_cache_hit": os.getenv("TRITON_PIM_LUT_CACHE_HIT", "1"),
+        "vendor_backend": os.getenv("TRITON_PIM_VENDOR_BACKEND", ""),
+        "vendor_backend_verbose": os.getenv("TRITON_PIM_VENDOR_BACKEND_VERBOSE", ""),
+        "vendor_bench_warmup": os.getenv("TRITON_PIM_VENDOR_BENCH_WARMUP", ""),
+        "vendor_bench_repeat": os.getenv("TRITON_PIM_VENDOR_BENCH_REPEAT", ""),
+        "vendor_root": vendor_root,
+        "vendor_package": os.getenv("TRITON_PIM_VENDOR_PACKAGE", ""),
+        "vendor_adapter": _path_signature(str(Path(vendor_root) / "adapter" / "libupmem_pim_adapter.so"))
+        if vendor_root else {},
         "default_script": _path_signature(str(default_script)),
     }
 

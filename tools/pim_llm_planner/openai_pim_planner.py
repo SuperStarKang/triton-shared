@@ -12,7 +12,7 @@ import sys
 
 def _planner_failure(reason):
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "candidates": [],
         "reason": reason,
     }
@@ -46,8 +46,8 @@ def main():
 
     instructions = (
         "You are a PIM-aware Triton tiling planner. "
-        "Generate candidate tiling factors for UPMEM PIM GEMM. "
-        "Use hardware metadata, prebuilt binary metadata, and LUT profiling "
+        "Generate candidate tiling factors for the requested PIM vendor and prebuilt binary. "
+        "Use vendor capability, binary metadata, binary constraints, and LUT profiling "
         "history when available. If request.history.previous_rounds is not "
         "empty, use the measured timings from earlier rounds to avoid slow "
         "patterns and propose better candidates for the next round. "
@@ -55,11 +55,12 @@ def main():
         "do not repeat candidates unless the final round needs to confirm the "
         "current best. Use request.history.round_analysis.bad_patterns as hard "
         "negative guidance. "
-        "Return only JSON with schema_version=1, candidates, and reason. "
+        "Return only JSON with schema_version=2, candidates, and reason. "
         "Do not return markdown. "
-        "Each candidate must contain integer BLOCK_M, BLOCK_N, BLOCK_K, ACTIVE_DPUS. "
-        "BLOCK_M, BLOCK_N, BLOCK_K must be positive powers of two. "
-        "ACTIVE_DPUS must be positive and must not exceed constraints.max_active_dpus. "
+        "Each candidate must contain integer tile_m, tile_n, tile_k, worker_count, "
+        "tasklets_per_worker, and binary_id. "
+        "tile_m, tile_n, and tile_k must satisfy request.binary.constraints. "
+        "worker_count must be positive and must not exceed the vendor max worker limit. "
         "You are not replacing autotune; you only generate top-k candidates that "
         "Triton/PIM autotune will benchmark."
     )
@@ -69,9 +70,16 @@ def main():
         "max_candidates": max_returned,
         "request": req,
         "required_response_example": {
-            "schema_version": 1,
+            "schema_version": 2,
             "candidates": [
-                {"BLOCK_M": 64, "BLOCK_N": 32, "BLOCK_K": 64, "ACTIVE_DPUS": 256}
+                {
+                    "tile_m": 64,
+                    "tile_n": 32,
+                    "tile_k": 64,
+                    "worker_count": 256,
+                    "tasklets_per_worker": 16,
+                    "binary_id": "vendor_binary_id"
+                }
             ],
             "reason": "short explanation",
         },
@@ -98,7 +106,7 @@ def main():
         print(json.dumps(_planner_failure("OpenAI response had no candidates")))
         return
 
-    obj["schema_version"] = 1
+    obj["schema_version"] = int(obj.get("schema_version", 2))
     print(json.dumps(obj))
 
 

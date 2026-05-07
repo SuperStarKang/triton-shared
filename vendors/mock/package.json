@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "package_name": "mock-pim",
+  "vendor": "MOCK",
+  "vendor_id": 999,
+  "adapter": {
+    "library": "__python_mock__",
+    "abi_version": 1
+  }
+}

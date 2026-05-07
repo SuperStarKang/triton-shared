@@ -59,6 +59,10 @@ def _cache_file(m: int, n: int, k: int) -> Path:
     return _cache_dir() / f"M{m}_N{n}_K{k}.json"
 
 
+def _default_upmem_pgemm_root() -> Path:
+    return Path(__file__).resolve().parents[1] / "vendors" / "upmem" / "pgemm"
+
+
 def _is_power_of_two(v: int) -> bool:
     return v > 0 and (v & (v - 1)) == 0
 
@@ -262,8 +266,7 @@ def _bad_patterns_from_measurements(measurements: list) -> list:
 
 
 def _load_profile_module():
-    repo_root = Path(__file__).resolve().parents[2]
-    profile_path = repo_root / "pgemm" / "profiling" / "profile_pim_lut.py"
+    profile_path = _default_upmem_pgemm_root() / "profiling" / "profile_pim_lut.py"
     spec = importlib.util.spec_from_file_location("pgemm_profile_pim_lut", profile_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"failed to load profiler module from {profile_path}")
@@ -286,11 +289,11 @@ def ensure_lut_cache(m: int, n: int, k: int, ndpu: int, reset_model: bool = Fals
     profiler = _load_profile_module()
     dpu_binary = os.getenv(
         "TRITON_PIM_DPU_BINARY",
-        str(Path(__file__).resolve().parents[2] / "pgemm" / "dpu" / "gemm_dpu_triton"),
+        str(_default_upmem_pgemm_root() / "dpu" / "gemm_dpu_triton"),
     )
     lib_path = os.getenv(
         "TRITON_PIM_LIB",
-        str(Path(__file__).resolve().parents[2] / "pgemm" / "lib" / "libPGEMM.so"),
+        str(_default_upmem_pgemm_root() / "lib" / "libPGEMM.so"),
     )
     os.environ.setdefault("TRITON_PIM_LIB", lib_path)
     os.environ.setdefault("TRITON_PIM_DPU_BINARY", dpu_binary)

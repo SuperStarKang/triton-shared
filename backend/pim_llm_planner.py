@@ -25,6 +25,16 @@ try:
 except ImportError:
     from pim_hardware_spec import UPMEM_PIM  # type: ignore[no-redef]
 
+try:
+    from .pim_backend import DEFAULT_DTYPE, DEFAULT_LAYOUT, PIMBackend
+except ImportError:
+    try:
+        from pim_backend import DEFAULT_DTYPE, DEFAULT_LAYOUT, PIMBackend  # type: ignore[no-redef]
+    except ImportError:
+        PIMBackend = None  # type: ignore[assignment]
+        DEFAULT_DTYPE = {"A": "int8", "B": "int8", "C": "int32"}  # type: ignore[assignment]
+        DEFAULT_LAYOUT = {"A": "row_major", "B": "row_major", "C": "row_major"}  # type: ignore[assignment]
+
 
 _TRUTHY = {"1", "true", "on", "yes", "y"}
 _DEFAULT_TARGET_METRIC = "latency_ms"
@@ -37,6 +47,7 @@ _DEFAULT_FEEDBACK_PATH = _DEFAULT_TOOL_DIR / "pim_llm_feedback.jsonl"
 
 _LATEST_EVENTS: Dict[Tuple[int, int, int], "PlannerEvent"] = {}
 _PLANNER_RESULTS: Dict[Tuple[Any, ...], "PlannerResult"] = {}
+_BACKEND_CONTEXT: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -128,7 +139,16 @@ def _path_metadata(path: str) -> Dict[str, Any]:
     }
 
 
+def _default_upmem_pgemm_root() -> Path:
+    return Path(__file__).resolve().parents[1] / "vendors" / "upmem" / "pgemm"
+
+
 def _hardware_request(ndpu: int) -> Dict[str, Any]:
+    backend_context = _backend_planner_context()
+    if backend_context is not None:
+        hardware = dict(backend_context["hardware"])
+        hardware["max_dpus"] = ndpu if backend_context["vendor"]["name"].upper() == "UPMEM" else hardware["max_workers"]
+        return hardware
     return {
         "vendor": "UPMEM",
         "max_dpus": ndpu,
@@ -140,14 +160,17 @@ def _hardware_request(ndpu: int) -> Dict[str, Any]:
 
 
 def _binary_request() -> Dict[str, Any]:
-    repo_root = Path(__file__).resolve().parents[2]
+    backend_context = _backend_planner_context()
+    if backend_context is not None:
+        return backend_context["binary"]
+    pgemm_root = _default_upmem_pgemm_root()
     dpu_binary = os.getenv(
         "TRITON_PIM_DPU_BINARY",
-        str(repo_root / "pgemm" / "dpu" / "gemm_dpu_triton"),
+        str(pgemm_root / "dpu" / "gemm_dpu_triton"),
     )
     host_library = os.getenv(
         "TRITON_PIM_LIB",
-        str(repo_root / "pgemm" / "lib" / "libPGEMM.so"),
+        str(pgemm_root / "lib" / "libPGEMM.so"),
     )
     return {
         "vendor": "UPMEM",
@@ -157,6 +180,27 @@ def _binary_request() -> Dict[str, Any]:
         "supported_dtype": {"A": "int8", "B": "int8", "C": "int32"},
         "compile_time_tasklets": UPMEM_PIM.default_tasklets,
     }
+
+
+def _vendor_request() -> Optional[Dict[str, Any]]:
+    backend_context = _backend_planner_context()
+    if backend_context is not None:
+        return backend_context["vendor"]
+    return None
+
+
+def _backend_planner_context() -> Optional[Dict[str, Any]]:
+    global _BACKEND_CONTEXT
+    if _BACKEND_CONTEXT is not None:
+        return _BACKEND_CONTEXT
+    if PIMBackend is None:
+        return None
+    try:
+        backend = PIMBackend()
+        _BACKEND_CONTEXT = backend.planner_context("matmul", DEFAULT_DTYPE, DEFAULT_LAYOUT)
+        return _BACKEND_CONTEXT
+    except Exception:
+        return None
 
 
 def _build_request(
@@ -180,6 +224,7 @@ def _build_request(
         "shape": {"M": m, "N": n, "K": k},
         "dtype": {"A": "int8", "B": "int8", "C": "int32"},
         "round": {"index": round_index, "total": total_rounds},
+        "vendor": _vendor_request(),
         "hardware": _hardware_request(ndpu),
         "binary": _binary_request(),
         "optimization_menu": [
@@ -600,7 +645,7 @@ def _validate_response(
     ndpu: int,
     max_returned: int,
 ) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[str], Optional[str], Optional[str]]:
-    if response.get("schema_version") != 1:
+    if response.get("schema_version") not in (1, 2):
         return [], [], [], [], "planner_schema_version_mismatch", None
 
     candidates = response.get("candidates")
@@ -646,6 +691,17 @@ def _validate_response(
 def _parse_candidate(item: Any) -> Tuple[Optional[Dict[str, int]], str]:
     if not isinstance(item, dict):
         return None, repr(item)
+    if any(key in item for key in ("tile_m", "tile_n", "tile_k", "worker_count")):
+        try:
+            active_dpus = int(item.get("worker_count", item.get("ACTIVE_DPUS")))
+            return {
+                "BLOCK_M": int(item.get("tile_m", item.get("BLOCK_M"))),
+                "BLOCK_N": int(item.get("tile_n", item.get("BLOCK_N"))),
+                "BLOCK_K": int(item.get("tile_k", item.get("BLOCK_K"))),
+                "ACTIVE_DPUS": active_dpus,
+            }, ""
+        except (TypeError, ValueError):
+            return None, f"{item!r}:missing_or_invalid_vendor_neutral_candidate"
     parsed: Dict[str, int] = {}
     for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "ACTIVE_DPUS"):
         try:

@@ -53,6 +53,7 @@ import builtins
 import os
 import time
 from contextlib import contextmanager
+from typing import Any, Dict, Optional, Tuple
 
 from triton import knobs
 from triton.runtime.autotuner import Autotuner, Config
@@ -138,6 +139,18 @@ def _llm_topk() -> int:
         return 8
 
 
+def _truthy_env(name: str) -> bool:
+    return os.getenv(name, "").lower() in ("1", "true", "on", "yes", "y")
+
+
+def _vendor_backend_enabled() -> bool:
+    return _truthy_env("TRITON_PIM_VENDOR_BACKEND")
+
+
+def _lut_cache_hit_enabled() -> bool:
+    return os.getenv("TRITON_PIM_LUT_CACHE_HIT", "1").lower() not in ("0", "false", "off", "no", "n")
+
+
 def _timing_value(timing):
     if isinstance(timing, (list, tuple)):
         return float(timing[0]) if timing else float("inf")
@@ -150,6 +163,87 @@ def _config_kwargs(config):
     if config is None:
         return None
     return dict(getattr(config, "kwargs", {}))
+
+
+def _config_signature(config):
+    kwargs = _config_kwargs(config) or {}
+    try:
+        return (
+            int(kwargs["BLOCK_M"]),
+            int(kwargs["BLOCK_N"]),
+            int(kwargs["BLOCK_K"]),
+            int(kwargs["ACTIVE_DPUS"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return tuple(sorted(kwargs.items()))
+
+
+def _config_from_lut_best(lut_best):
+    if not lut_best:
+        return None
+    try:
+        bm = int(lut_best.get("bm", lut_best.get("BLOCK_M")))
+        bn = int(lut_best.get("bn", lut_best.get("BLOCK_N")))
+        bk = int(lut_best.get("bk", lut_best.get("BLOCK_K")))
+        active_dpus = int(lut_best.get("active_dpus", lut_best.get("ACTIVE_DPUS")))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return Config({
+        "BLOCK_M": bm,
+        "BLOCK_N": bn,
+        "BLOCK_K": bk,
+        "ACTIVE_DPUS": active_dpus,
+    }, num_warps=4)
+
+
+def _lut_cache_round(lut_best, config):
+    return [{
+        "round_index": 0,
+        "total_rounds": 0,
+        "source": "lut_cache_hit",
+        "selected_candidate_ids": [],
+        "valid_candidate_ids": [],
+        "invalid_candidate_ids": [],
+        "fallback_reason": None,
+        "planner_latency_ms": 0.0,
+        "planner_reason": "LUT best used as cache seed before LLM/autotune",
+        "best_config": _config_kwargs(config),
+        "best_timing_ms": lut_best.get("total_ms") if isinstance(lut_best, dict) else None,
+        "timings_ms": [],
+    }]
+
+
+def _merge_baseline_configs(configs, baselines, max_configs):
+    merged = []
+    seen = set()
+    for config in list(baselines) + list(configs):
+        if config is None:
+            continue
+        sig = _config_signature(config)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        merged.append(config)
+        if len(merged) >= max_configs:
+            break
+    return merged
+
+
+def _tensor_dtype_name(value: Any, default: str) -> str:
+    dtype = getattr(value, "dtype", None)
+    if dtype is None:
+        return default
+    text = str(dtype)
+    if text.startswith("torch."):
+        text = text[len("torch."):]
+    return text
+
+
+def _first_present(mapping: Dict[str, Any], names) -> Any:
+    for name in names:
+        if name in mapping:
+            return mapping[name]
+    return None
 
 
 def _round_timings(timings):
@@ -275,8 +369,9 @@ class PIMNativeAutotuner(Autotuner):
     def _measure_configs(self, configs, args, kwargs):
         self.configs = expand_with_active_dpus(configs)
         pruned_configs = self.prune_configs(kwargs)
+        feedback_shape = self._shape_from_args(args, kwargs)
         bench_start = time.time()
-        timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+        timings = self._benchmark_pruned_configs(pruned_configs, args, kwargs, feedback_shape)
         bench_end = time.time()
         self.bench_time = bench_end - bench_start
         best_config = builtins.min(timings, key=timings.get)
@@ -284,6 +379,91 @@ class PIMNativeAutotuner(Autotuner):
         self.pre_hook(full_nargs, reset_only=True)
         self.configs_timings = timings
         return best_config, timings
+
+    def _shape_from_args(self, args, kwargs):
+        all_args = {**dict(zip(self.arg_names, args)), **kwargs}
+        if all(name in all_args for name in ("M", "N", "K")):
+            return {
+                "M": int(all_args["M"]),
+                "N": int(all_args["N"]),
+                "K": int(all_args["K"]),
+            }
+        return None
+
+    def _vendor_backend_context(self, args, kwargs, shape) -> Optional[Tuple[Any, Dict[str, Any], Dict[str, str], Dict[str, str]]]:
+        if not _vendor_backend_enabled() or shape is None:
+            return None
+        try:
+            from .pim_backend import DEFAULT_LAYOUT, PIMBackend
+        except ImportError:
+            try:
+                from pim_backend import DEFAULT_LAYOUT, PIMBackend  # type: ignore[no-redef]
+            except ImportError:
+                return None
+
+        all_args = {**dict(zip(self.arg_names, args)), **kwargs}
+        a = _first_present(all_args, ("a_ptr", "A", "a"))
+        b = _first_present(all_args, ("b_ptr", "B", "b"))
+        c = _first_present(all_args, ("c_ptr", "C", "c"))
+        if a is None or b is None or c is None:
+            return None
+        dtype = {
+            "A": _tensor_dtype_name(a, "int8"),
+            "B": _tensor_dtype_name(b, "int8"),
+            "C": _tensor_dtype_name(c, "int32"),
+        }
+        try:
+            backend = PIMBackend()
+        except Exception as exc:
+            if _truthy_env("TRITON_PIM_VENDOR_BACKEND_VERBOSE"):
+                print(f"[PIM vendor backend] unavailable: {exc}", flush=True)
+            return None
+        return backend, {"A": a, "B": b, "C": c}, dtype, DEFAULT_LAYOUT
+
+    def _benchmark_with_vendor_backend(self, pruned_configs, args, kwargs, shape):
+        context = self._vendor_backend_context(args, kwargs, shape)
+        if context is None:
+            return None
+        backend, buffers, dtype, layout = context
+        try:
+            plans = backend.plans_from_triton_configs("matmul", shape, list(pruned_configs), dtype=dtype, layout=layout)
+            best_plan, measurements = backend.benchmark_plans(
+                "matmul",
+                shape,
+                plans,
+                buffers,
+                dtype=dtype,
+                layout=layout,
+                target_metric=_target_metric(),
+            )
+        except Exception as exc:
+            if _truthy_env("TRITON_PIM_VENDOR_BACKEND_VERBOSE"):
+                print(f"[PIM vendor backend] benchmark fallback: {exc}", flush=True)
+            return None
+
+        timings = {}
+        best_kwargs = best_plan.to_triton_kwargs()
+        for config, plan in zip(pruned_configs, plans):
+            record = measurements.get(plan.candidate_id(), {})
+            stats = record.get("stats", {})
+            p50_ms = float(stats.get("p50_ms", stats.get("total_ms", float("inf"))))
+            p20_ms = float(stats.get("p20_ms", p50_ms))
+            p80_ms = float(stats.get("p80_ms", p50_ms))
+            timings[config] = [p50_ms, p20_ms, p80_ms]
+            if dict(config.kwargs) == best_kwargs:
+                timings[config] = [p50_ms, p20_ms, p80_ms]
+        print(
+            f"[PIM vendor backend] measured {len(timings)} configs via "
+            f"{backend.package.vendor} adapter for M={shape['M']} N={shape['N']} K={shape['K']}",
+            flush=True,
+        )
+        return timings
+
+    def _benchmark_pruned_configs(self, pruned_configs, args, kwargs, shape):
+        vendor_timings = self._benchmark_with_vendor_backend(pruned_configs, args, kwargs, shape)
+        if vendor_timings is not None:
+            return vendor_timings
+        return {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
 
     def _record_online_lut(self, shape, timings):
         if shape is None or not timings:
@@ -296,6 +476,7 @@ class PIMNativeAutotuner(Autotuner):
         all_rounds = []
         round_feedback = []
         lut_best = get_best_config_lut(shape["M"], shape["N"], shape["K"], ndpu)
+        lut_best_config = _config_from_lut_best(lut_best)
 
         for round_index in range(1, total_rounds + 1):
             planner_result = get_pim_llm_planner_configs(
@@ -324,6 +505,11 @@ class PIMNativeAutotuner(Autotuner):
                 ndpu,
                 _llm_topk(),
                 allow_best_repeat=(round_index == total_rounds),
+            )
+            configs = _merge_baseline_configs(
+                configs,
+                [lut_best_config, best_config],
+                _llm_topk(),
             )
 
             print(
@@ -436,6 +622,36 @@ class PIMNativeAutotuner(Autotuner):
                     _maybe_write_cache_hit_feedback(feedback_shape, cached_config)
                     return self._run_with_config(cached_config, args, kwargs)
 
+            if _lut_cache_hit_enabled() and feedback_shape is not None:
+                lut_best = get_best_config_lut(
+                    feedback_shape["M"],
+                    feedback_shape["N"],
+                    feedback_shape["K"],
+                    _ndpu_budget(),
+                )
+                lut_config = _config_from_lut_best(lut_best)
+                if lut_config is not None:
+                    self.cache[key] = lut_config
+                    self.best_config = lut_config
+                    rounds = _lut_cache_round(lut_best, lut_config)
+                    if self.cache_results:
+                        store_best_config(
+                            self.fn,
+                            key,
+                            feedback_shape,
+                            _ndpu_budget(),
+                            _target_metric(),
+                            lut_config,
+                            rounds=rounds,
+                        )
+                    print(
+                        "[PIM autotune] using LUT best as cache seed; "
+                        "set TRITON_PIM_LUT_CACHE_HIT=0 to force LLM/autotune",
+                        flush=True,
+                    )
+                    _maybe_write_cache_hit_feedback(feedback_shape, lut_config)
+                    return self._run_with_config(lut_config, args, kwargs)
+
             rounds = []
             if planner_enabled() and feedback_shape is not None and _llm_rounds() >= 1:
                 round_best, fallback_configs, rounds = self._run_llm_rounds(
@@ -473,7 +689,7 @@ class PIMNativeAutotuner(Autotuner):
 
                     def benchmark():
                         bench_start = time.time()
-                        timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+                        timings = self._benchmark_pruned_configs(pruned_configs, args, kwargs, feedback_shape)
                         bench_end = time.time()
                         self.bench_time = bench_end - bench_start
                         self.cache[key] = builtins.min(timings, key=timings.get)

@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "package_name": "upmem-pim",
+  "vendor": "UPMEM",
+  "vendor_id": 1,
+  "adapter": {
+    "library": "adapter/libupmem_pim_adapter.so",
+    "abi_version": 1
+  }
+}

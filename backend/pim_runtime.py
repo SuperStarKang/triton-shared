@@ -1,7 +1,12 @@
 import ctypes
 import os
+from pathlib import Path
 
 _LIB = None
+
+
+def _default_upmem_pgemm_root() -> Path:
+    return Path(__file__).resolve().parents[1] / "vendors" / "upmem" / "pgemm"
 
 
 class PimCallStats(ctypes.Structure):
@@ -86,7 +91,7 @@ def _load_lib():
         return _LIB
     lib_path = os.getenv(
         "TRITON_PIM_LIB",
-        "/home/dlrkdals/Triton/pgemm/lib/libPGEMM.so",
+        str(_default_upmem_pgemm_root() / "lib" / "libPGEMM.so"),
     )
     _LIB = ctypes.CDLL(lib_path)
     _LIB.triton_pim_init.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
@@ -185,7 +190,7 @@ def triton_pim_matmul_mlir(
     if dpu_binary_path is None:
         dpu_binary_path = os.getenv(
             "TRITON_PIM_DPU_BINARY",
-            "/home/dlrkdals/PGEMMlib/PGEMMLib_With_AutoTuner/dpu/gemm_dpu_triton",
+            str(_default_upmem_pgemm_root() / "dpu" / "gemm_dpu_triton"),
         )
     grid_m = (m + tile_m - 1) // tile_m
     grid_n = (n + tile_n - 1) // tile_n

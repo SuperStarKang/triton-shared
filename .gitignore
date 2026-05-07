@@ -8,4 +8,7 @@ build/*
 /tools/pim_llm_planner/*.jsonl
 /tools/pim_llm_planner/cache/
 
-docs
+docs/
+docs/
+docs/*.md
+/vendors/*/adapter/*.so
