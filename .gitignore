@@ -5,3 +5,7 @@ build/*
 .vscode/*
 /python/examples/test_core.py
 /python/examples/test_annotations.py
+/tools/pim_llm_planner/*.jsonl
+/tools/pim_llm_planner/cache/
+
+docs

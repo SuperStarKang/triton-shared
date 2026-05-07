@@ -57,7 +57,136 @@ from contextlib import contextmanager
 from triton import knobs
 from triton.runtime.autotuner import Autotuner, Config
 
-from .pim_config import expand_with_active_dpus
+from .pim_config import (
+    expand_with_active_dpus,
+    get_pim_llm_planner_configs,
+    get_pim_mm_fallback_configs,
+)
+from .pim_autotune import get_best_config_lut, record_measured_configs
+from .pim_llm_planner import planner_enabled
+from .pim_plan_cache import load_best_config, store_best_config
+
+
+def _maybe_write_llm_feedback(shape, best_config, timings, rounds=None):
+    try:
+        from .pim_llm_planner import consume_planner_event, write_feedback_jsonl
+    except ImportError:
+        from pim_llm_planner import consume_planner_event, write_feedback_jsonl  # type: ignore[no-redef]
+
+    if not shape:
+        return
+    event = consume_planner_event(shape)
+    write_feedback_jsonl(event, best_config, timings, rounds=rounds)
+
+
+def _maybe_write_cache_hit_feedback(shape, best_config):
+    try:
+        from .pim_llm_planner import write_cache_hit_feedback_jsonl
+    except ImportError:
+        from pim_llm_planner import write_cache_hit_feedback_jsonl  # type: ignore[no-redef]
+
+    write_cache_hit_feedback_jsonl(shape, best_config)
+
+
+def _supplement_configs(configs, round_feedback, ndpu, max_configs, allow_best_repeat=False):
+    try:
+        from .pim_llm_planner import supplement_with_neighbor_configs
+    except ImportError:
+        from pim_llm_planner import supplement_with_neighbor_configs  # type: ignore[no-redef]
+
+    return supplement_with_neighbor_configs(
+        configs,
+        round_feedback,
+        ndpu,
+        max_configs,
+        allow_best_repeat=allow_best_repeat,
+    )
+
+
+def _ndpu_budget() -> int:
+    env = os.getenv("TRITON_PIM_NDPU", "")
+    try:
+        return max(1, int(env)) if env else 2560
+    except ValueError:
+        return 2560
+
+
+def _target_metric() -> str:
+    try:
+        from .pim_llm_planner import target_metric
+    except ImportError:
+        try:
+            from pim_llm_planner import target_metric  # type: ignore[no-redef]
+        except ImportError:
+            return os.getenv("TRITON_PIM_LLM_TARGET_METRIC", "latency_ms")
+    return target_metric()
+
+
+def _llm_rounds() -> int:
+    raw = os.getenv("TRITON_PIM_LLM_ROUNDS", "3")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 3
+
+
+def _llm_topk() -> int:
+    raw = os.getenv("TRITON_PIM_LLM_TOPK", "8")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 8
+
+
+def _timing_value(timing):
+    if isinstance(timing, (list, tuple)):
+        return float(timing[0]) if timing else float("inf")
+    if timing is None:
+        return float("inf")
+    return float(timing)
+
+
+def _config_kwargs(config):
+    if config is None:
+        return None
+    return dict(getattr(config, "kwargs", {}))
+
+
+def _round_timings(timings):
+    if not timings:
+        return []
+    records = []
+    for config, timing in timings.items():
+        if isinstance(timing, (list, tuple)):
+            timing_ms = {
+                "p50": timing[0] if len(timing) > 0 else None,
+                "p20": timing[1] if len(timing) > 1 else None,
+                "p80": timing[2] if len(timing) > 2 else None,
+            }
+        else:
+            timing_ms = {"value": timing}
+        records.append({
+            "config": _config_kwargs(config),
+            "timing_ms": timing_ms,
+        })
+    return records
+
+
+def _round_record(event, best_config, timings):
+    best_timing = _timing_value(timings.get(best_config)) if timings and best_config is not None else None
+    return {
+        "round_index": event.round_index,
+        "total_rounds": event.total_rounds,
+        "selected_candidate_ids": event.selected_candidate_ids,
+        "valid_candidate_ids": event.valid_candidate_ids,
+        "invalid_candidate_ids": event.invalid_candidate_ids,
+        "fallback_reason": event.fallback_reason,
+        "planner_latency_ms": event.planner_latency_ms,
+        "planner_reason": event.planner_reason,
+        "best_config": _config_kwargs(best_config),
+        "best_timing_ms": best_timing,
+        "timings_ms": _round_timings(timings),
+    }
 
 
 def _pim_cpu_do_bench(kernel_call, quantiles):
@@ -143,6 +272,110 @@ class PIMNativeAutotuner(Autotuner):
             raise ValueError("PIM autotune config factory returned no configs")
         return expand_with_active_dpus(resolved)
 
+    def _measure_configs(self, configs, args, kwargs):
+        self.configs = expand_with_active_dpus(configs)
+        pruned_configs = self.prune_configs(kwargs)
+        bench_start = time.time()
+        timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+        bench_end = time.time()
+        self.bench_time = bench_end - bench_start
+        best_config = builtins.min(timings, key=timings.get)
+        full_nargs = {**self.nargs, **kwargs, **best_config.all_kwargs()}
+        self.pre_hook(full_nargs, reset_only=True)
+        self.configs_timings = timings
+        return best_config, timings
+
+    def _record_online_lut(self, shape, timings):
+        if shape is None or not timings:
+            return
+        record_measured_configs(shape["M"], shape["N"], shape["K"], timings)
+
+    def _run_llm_rounds(self, args, kwargs, shape, ndpu, total_rounds):
+        best_config = None
+        best_timing = None
+        all_rounds = []
+        round_feedback = []
+        lut_best = get_best_config_lut(shape["M"], shape["N"], shape["K"], ndpu)
+
+        for round_index in range(1, total_rounds + 1):
+            planner_result = get_pim_llm_planner_configs(
+                shape["M"],
+                shape["N"],
+                shape["K"],
+                ndpu,
+                lut_best=lut_best,
+                round_index=round_index,
+                total_rounds=total_rounds,
+                round_feedback=round_feedback,
+            )
+            event = planner_result.event
+            if planner_result.used_fallback or not planner_result.configs:
+                all_rounds.append(_round_record(event, None, None))
+                if best_config is not None:
+                    break
+                fallback_configs = get_pim_mm_fallback_configs(
+                    shape["M"], shape["N"], shape["K"], ndpu, lut_best=lut_best
+                )
+                return None, fallback_configs, all_rounds
+
+            configs = _supplement_configs(
+                planner_result.configs,
+                round_feedback,
+                ndpu,
+                _llm_topk(),
+                allow_best_repeat=(round_index == total_rounds),
+            )
+
+            print(
+                f"[PIM LLM planner] round {round_index}/{total_rounds}: "
+                f"using {len(configs)} generated/neighbor configs "
+                f"for M={shape['M']} N={shape['N']} K={shape['K']} "
+                f"({event.planner_latency_ms:.1f} ms)",
+                flush=True,
+            )
+            round_best, timings = self._measure_configs(configs, args, kwargs)
+            self._record_online_lut(shape, timings)
+            round_best_timing = _timing_value(timings.get(round_best))
+            record = _round_record(event, round_best, timings)
+            all_rounds.append(record)
+            round_feedback.append(record)
+
+            if best_config is None or round_best_timing < best_timing:
+                best_config = round_best
+                best_timing = round_best_timing
+
+        return best_config, None, all_rounds
+
+    def _run_with_config(self, config, args, kwargs):
+        if config.pre_hook is not None:
+            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
+            config.pre_hook(full_nargs)
+        active_dpus = config.kwargs.get("ACTIVE_DPUS")
+        with self._active_dpus_env(active_dpus):
+            return self.fn.run(
+                *args,
+                **kwargs,
+                **config.all_kwargs(),
+            )
+
+    def _build_run_context(self, args, kwargs):
+        self.nargs = dict(zip(self.arg_names, args))
+        all_args = {**self.nargs, **kwargs}
+        kernel_args = {k: v for (k, v) in all_args.items() if k in self.arg_names}
+        key = [kernel_args[name] for name in self.keys if name in kernel_args]
+        for _, arg in kernel_args.items():
+            if hasattr(arg, "dtype"):
+                key.append(str(arg.dtype))
+        tuning_key = tuple(key)
+        shape = None
+        if all(name in all_args for name in ("M", "N", "K")):
+            shape = {
+                "M": int(all_args["M"]),
+                "N": int(all_args["N"]),
+                "K": int(all_args["K"]),
+            }
+        return tuning_key, shape
+
     @contextmanager
     def _active_dpus_env(self, active_dpus):
         prev = os.environ.get("TRITON_PIM_ACTIVE_DPUS")
@@ -177,19 +410,63 @@ class PIMNativeAutotuner(Autotuner):
 
     def run(self, *args, **kwargs):
         old_configs = self.configs
-        self.configs = self._resolve_configs(args, kwargs)
         try:
-            self.nargs = dict(zip(self.arg_names, args))
+            key, feedback_shape = self._build_run_context(args, kwargs)
+
+            # Cache hit must happen before shape-aware config resolution.  This
+            # avoids calling the LLM planner when a measured best config for the
+            # same problem signature is already known.
+            if key in self.cache:
+                config = self.cache[key]
+                self.best_config = config
+                _maybe_write_cache_hit_feedback(feedback_shape, config)
+                return self._run_with_config(config, args, kwargs)
+
+            if self.cache_results:
+                cached_config = load_best_config(
+                    self.fn,
+                    key,
+                    feedback_shape,
+                    _ndpu_budget(),
+                    _target_metric(),
+                )
+                if cached_config is not None:
+                    self.cache[key] = cached_config
+                    self.best_config = cached_config
+                    _maybe_write_cache_hit_feedback(feedback_shape, cached_config)
+                    return self._run_with_config(cached_config, args, kwargs)
+
+            rounds = []
+            if planner_enabled() and feedback_shape is not None and _llm_rounds() >= 1:
+                round_best, fallback_configs, rounds = self._run_llm_rounds(
+                    args, kwargs, feedback_shape, _ndpu_budget(), _llm_rounds()
+                )
+                if round_best is not None:
+                    self.cache[key] = round_best
+                    self.best_config = round_best
+                    if self.cache_results:
+                        store_best_config(
+                            self.fn,
+                            key,
+                            feedback_shape,
+                            _ndpu_budget(),
+                            _target_metric(),
+                            round_best,
+                            rounds=rounds,
+                        )
+                    ret = self._run_with_config(round_best, args, kwargs)
+                    _maybe_write_llm_feedback(feedback_shape, round_best, None, rounds=rounds)
+                    return ret
+                if fallback_configs is not None:
+                    self.configs = fallback_configs
+                else:
+                    self.configs = self._resolve_configs(args, kwargs)
+            else:
+                self.configs = self._resolve_configs(args, kwargs)
+
             used_cached_result = True
-            key = None
+            timings_for_feedback = None
             if len(self.configs) > 1:
-                all_args = {**self.nargs, **kwargs}
-                _args = {k: v for (k, v) in all_args.items() if k in self.arg_names}
-                key = [_args[key] for key in self.keys if key in _args]
-                for _, arg in _args.items():
-                    if hasattr(arg, "dtype"):
-                        key.append(str(arg.dtype))
-                key = tuple(key)
                 if key not in self.cache:
                     used_cached_result = False
                     pruned_configs = self.prune_configs(kwargs)
@@ -203,29 +480,36 @@ class PIMNativeAutotuner(Autotuner):
                         full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
                         self.pre_hook(full_nargs, reset_only=True)
                         self.configs_timings = timings
+                        nonlocal_timings[0] = timings
+
+                    nonlocal_timings = [None]
 
                     if self.cache_results:
                         used_cached_result = self.check_disk_cache(key, pruned_configs, benchmark)
                     else:
                         benchmark()
+                    timings_for_feedback = nonlocal_timings[0]
+                    self._record_online_lut(feedback_shape, timings_for_feedback)
 
                 config = self.cache[key]
             else:
                 config = self.configs[0]
             self.best_config = config
+            if self.cache_results:
+                store_best_config(
+                    self.fn,
+                    key,
+                    feedback_shape,
+                    _ndpu_budget(),
+                    _target_metric(),
+                    config,
+                    rounds=rounds,
+                )
             if knobs.autotuning.print and not used_cached_result:
                 print(f"Triton autotuning for function {self.base_fn.__name__},\nwith key as {key},\n"
                       f"finished after {self.bench_time:.2f}s,\nbest config selected: {self.best_config};")
-            if config.pre_hook is not None:
-                full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
-                config.pre_hook(full_nargs)
-            active_dpus = config.kwargs.get("ACTIVE_DPUS")
-            with self._active_dpus_env(active_dpus):
-                ret = self.fn.run(
-                    *args,
-                    **kwargs,
-                    **config.all_kwargs(),
-                )
+            ret = self._run_with_config(config, args, kwargs)
+            _maybe_write_llm_feedback(feedback_shape, config, timings_for_feedback, rounds=rounds)
             return ret
         finally:
             self.nargs = None

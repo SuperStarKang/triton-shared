@@ -3,10 +3,11 @@ PIM offline profiling tool — generates the disk LUT used by get_pim_mm_configs
 
 Role
 ----
-This module is an **offline / fallback utility**, not the primary autotune path.
-The canonical autotune path is @triton.autotune + PIMNativeAutotuner
-(pim_autotuner.py), which benchmarks each (BLOCK_M, BLOCK_N, BLOCK_K, ACTIVE_DPUS)
-config directly and caches the winner via Triton's standard mechanism.
+This module is an **offline / fallback utility** plus the per-shape measurement
+store used by the PIM autotune path.  The canonical autotune path is
+@triton.autotune + PIMNativeAutotuner (pim_autotuner.py), which checks the
+per-shape best-config cache first, benchmarks candidates on cache miss, and
+stores the winner in the same JSON file used as LLM feedback memory.
 
 Use this module when you want to pre-profile a set of GEMM shapes offline and
 build a performance LUT that seeds get_pim_mm_configs() with warm-start configs:
@@ -16,9 +17,9 @@ build a performance LUT that seeds get_pim_mm_configs() with warm-start configs:
     best = get_best_active_dpus(m, n, k, bm, bk, bn, ndpu, ...)
 
 The resulting JSON files in $TRITON_CACHE_DIR/pim_autotune/ are then read by
-get_pim_mm_configs(). When a LUT exists, runtime picks the globally best
-(BM, BN, BK, ACTIVE_DPUS) from that LUT and skips online autotune. When no LUT
-exists, runtime falls back to the normal Triton autotune path.
+get_pim_mm_configs() as fallback/static hints and by the LLM planner as
+best/worst history.  The measured best-config cache is stored in the same
+per-shape JSON.
 
 Cache key  : (M, N, K)
 Cache value: per (BM, BK, BN) tile config → best_active_dpus + all candidate records
@@ -28,6 +29,7 @@ Disk path  : $TRITON_CACHE_DIR/pim_autotune/M{m}_N{n}_K{k}.json
 import importlib.util
 import json
 import os
+import time
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -81,6 +83,182 @@ def _save_disk_cache(m: int, n: int, k: int, data: dict) -> None:
     p = _cache_file(m, n, k)
     with open(p, "w") as f:
         json.dump(data, f, indent=2)
+
+
+def record_measured_configs(m: int, n: int, k: int, timings: dict) -> None:
+    """Merge online autotune measurements into the per-shape PIM LUT.
+
+    The offline profiler records detailed PIM runtime breakdowns.  The Python
+    autotuner only receives end-to-end timing quantiles, but persisting those
+    measurements still gives the LLM planner useful best/worst history when the
+    offline LUT directory is empty.
+    """
+    if not timings:
+        return
+
+    disk_data = _load_disk_cache(m, n, k)
+    disk_data.setdefault("schema_version", 2)
+    disk_data.setdefault("shape", {"M": m, "N": n, "K": k})
+    measurements = disk_data.setdefault("measurements", {})
+    for config, timing in timings.items():
+        kwargs = getattr(config, "kwargs", {})
+        try:
+            bm = int(kwargs["BLOCK_M"])
+            bn = int(kwargs["BLOCK_N"])
+            bk = int(kwargs["BLOCK_K"])
+            active_dpus = int(kwargs["ACTIVE_DPUS"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        total_ms = _timing_p50(timing)
+        if total_ms is None:
+            continue
+
+        tile_key = f"{bm},{bk},{bn}"
+        tile_data = disk_data.setdefault(tile_key, {"best_active_dpus": active_dpus, "candidates": []})
+        candidates = tile_data.setdefault("candidates", [])
+        record = {
+            "active_dpus": active_dpus,
+            "total_ms": round(total_ms, 3),
+            "p20_ms": _timing_at(timing, 1),
+            "p80_ms": _timing_at(timing, 2),
+            "source": "online_llm_autotune",
+        }
+        _upsert_candidate_record(candidates, record)
+        best = min(candidates, key=lambda item: item.get("total_ms", float("inf")))
+        tile_data["best_active_dpus"] = best["active_dpus"]
+        _upsert_measurement(
+            measurements,
+            {
+                "BLOCK_M": bm,
+                "BLOCK_N": bn,
+                "BLOCK_K": bk,
+                "ACTIVE_DPUS": active_dpus,
+            },
+            timing,
+        )
+
+    _refresh_measurement_analysis(disk_data)
+    _save_disk_cache(m, n, k, disk_data)
+    for key in list(_best_config_lut):
+        if key[:3] == (m, n, k):
+            _best_config_lut.pop(key, None)
+
+
+def _timing_p50(timing):
+    return _timing_at(timing, 0)
+
+
+def _timing_at(timing, index):
+    try:
+        if isinstance(timing, (list, tuple)):
+            return round(float(timing[index]), 3) if len(timing) > index else None
+        return round(float(timing), 3)
+    except (TypeError, ValueError):
+        return None
+
+
+def _upsert_candidate_record(candidates: list, record: dict) -> None:
+    for idx, item in enumerate(candidates):
+        if item.get("active_dpus") == record["active_dpus"] and item.get("source") == record["source"]:
+            if record["total_ms"] < item.get("total_ms", float("inf")):
+                candidates[idx] = record
+            return
+    candidates.append(record)
+
+
+def _candidate_id(config: dict) -> str:
+    return (
+        f"bm{config['BLOCK_M']}_bn{config['BLOCK_N']}_"
+        f"bk{config['BLOCK_K']}_dpus{config['ACTIVE_DPUS']}"
+    )
+
+
+def _upsert_measurement(measurements: dict, config: dict, timing) -> None:
+    cid = _candidate_id(config)
+    entry = measurements.setdefault(cid, {
+        "id": cid,
+        "config": config,
+        "samples": [],
+        "aggregate": {},
+    })
+    sample = {
+        "p50_ms": _timing_at(timing, 0),
+        "p20_ms": _timing_at(timing, 1),
+        "p80_ms": _timing_at(timing, 2),
+        "source": "online_llm_autotune",
+        "timestamp": int(time.time()),
+    }
+    entry["samples"].append(sample)
+    _refresh_measurement_entry(entry)
+
+
+def _refresh_measurement_entry(entry: dict) -> None:
+    samples = [s for s in entry.get("samples", []) if s.get("p50_ms") is not None]
+    samples.sort(key=lambda item: item["p50_ms"])
+    if not samples:
+        entry["aggregate"] = {"num_samples": 0}
+        return
+    entry["aggregate"] = {
+        "num_samples": len(samples),
+        "best_p50_ms": samples[0]["p50_ms"],
+        "median_p50_ms": samples[len(samples) // 2]["p50_ms"],
+        "best_sample": samples[0],
+    }
+
+
+def _refresh_measurement_analysis(data: dict) -> None:
+    measurements = [
+        item for item in data.get("measurements", {}).values()
+        if item.get("aggregate", {}).get("best_p50_ms") is not None
+    ]
+    measurements.sort(key=lambda item: item["aggregate"]["best_p50_ms"])
+    best_records = [_analysis_record(item) for item in measurements[:16]]
+    worst_records = [_analysis_record(item) for item in reversed(measurements[-16:])]
+    data["analysis"] = {
+        "best_records": best_records,
+        "worst_records": worst_records,
+        "bad_patterns": _bad_patterns_from_measurements(measurements),
+        "do_not_repeat_candidate_ids": [item["id"] for item in measurements],
+    }
+    if measurements:
+        best = measurements[0]
+        data["best_config"] = {
+            **best["config"],
+            "kwargs": dict(best["config"]),
+            "p50_ms": best["aggregate"]["best_p50_ms"],
+            "source": "measurement_analysis",
+        }
+
+
+def _analysis_record(item: dict) -> dict:
+    return {
+        "id": item["id"],
+        "config": item["config"],
+        "p50_ms": item["aggregate"]["best_p50_ms"],
+        "num_samples": item["aggregate"].get("num_samples", 0),
+    }
+
+
+def _bad_patterns_from_measurements(measurements: list) -> list:
+    if len(measurements) < 2:
+        return []
+    best_ms = measurements[0]["aggregate"]["best_p50_ms"]
+    bad = [
+        item for item in measurements
+        if item["aggregate"]["best_p50_ms"] >= best_ms * 1.15
+    ]
+    patterns = []
+    small_bn = sorted({item["config"]["BLOCK_N"] for item in bad if item["config"]["BLOCK_N"] <= 16})
+    if small_bn:
+        patterns.append(f"BN={small_bn} appeared in slow measured configs")
+    high_dpus = sorted({item["config"]["ACTIVE_DPUS"] for item in bad if item["config"]["ACTIVE_DPUS"] >= 2048})
+    if high_dpus:
+        patterns.append(f"ACTIVE_DPUS={high_dpus} appeared in slow measured configs")
+    high_bk = sorted({item["config"]["BLOCK_K"] for item in bad if item["config"]["BLOCK_K"] >= 256})
+    if high_bk:
+        patterns.append(f"BK={high_bk} should stay near measured winners only")
+    return patterns[:6]
 
 
 def _load_profile_module():

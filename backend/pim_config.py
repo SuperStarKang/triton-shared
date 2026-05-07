@@ -17,10 +17,12 @@ get_pim_mm_configs(m, n, k, ndpu)
             ...
 
     Runtime policy:
-      1. If an offline LUT exists for (M, N, K), return exactly one config:
-         the globally best (BM, BN, BK, ACTIVE_DPUS) found during profiling.
-         In this mode runtime does not re-benchmark configs.
-      2. If no LUT exists, fall back to the default Triton autotune search space.
+      1. If TRITON_PIM_LLM_PLANNER=1, PIMNativeAutotuner invokes the planner
+         inside the autotune cache-miss path.  This helper only provides the
+         fallback/static config space.
+      2. Use an offline LUT best config
+         when available.
+      3. If no LUT exists, fall back to the default Triton autotune search space.
 
     When M/N/K are not yet known at decoration time, use
     make_pim_mm_config_factory(...) or expand_with_active_dpus(...) instead.
@@ -39,10 +41,12 @@ import os
 import triton
 try:
     from .pim_autotune import _dpu_candidates, ensure_lut_cache, get_best_config_lut
+    from .pim_llm_planner import select_pim_mm_configs
 except ImportError:
     # Fallback for scripts that import pim_config directly via sys.path
     # rather than through the triton.backends.triton_shared package.
     from pim_autotune import _dpu_candidates, ensure_lut_cache, get_best_config_lut  # type: ignore[no-redef]
+    from pim_llm_planner import select_pim_mm_configs  # type: ignore[no-redef]
 
 # Default block size candidates (BM, BK, BN) when no LUT data is available.
 _DEFAULT_BLOCK_SIZES = [
@@ -77,20 +81,58 @@ def get_pim_mm_configs(m: int, n: int, k: int, ndpu: int = 0) -> list:
                  0 → read TRITON_PIM_NDPU env var (default 2560).
 
     Strategy:
-      1. If the offline LUT has sweep data for (M, N, K), return exactly one
-         config: the globally best Triton-compatible (BM, BN, BK, ACTIVE_DPUS)
-         under the ndpu budget. Runtime then executes that config directly.
-      2. If no LUT exists yet, run offline profiling once to generate it.
-      3. Only if LUT generation or lookup still fails, fall back to the
-         default Triton autotune search space.
+      1. Return the offline LUT best config when available.
+      2. If LUT generation or lookup fails, return the default online config
+         search space.
+
+    LLM planner candidates are intentionally not generated here.  They are
+    generated inside PIMNativeAutotuner.run() after the per-shape best-config
+    cache has missed.
     """
     if ndpu <= 0:
         ndpu = _ndpu_budget()
 
-    best = get_best_config_lut(m, n, k, ndpu)
+    return get_pim_mm_fallback_configs(m, n, k, ndpu, lut_best=get_best_config_lut(m, n, k, ndpu))
+
+
+def get_pim_llm_planner_configs(
+    m: int,
+    n: int,
+    k: int,
+    ndpu: int = 0,
+    lut_best=None,
+    round_index: int = 1,
+    total_rounds: int = 1,
+    round_feedback=None,
+):
+    if ndpu <= 0:
+        ndpu = _ndpu_budget()
+    return select_pim_mm_configs(
+        m, n, k, ndpu,
+        _DEFAULT_BLOCK_SIZES,
+        _dpu_candidates,
+        lut_best=lut_best,
+        round_index=round_index,
+        total_rounds=total_rounds,
+        round_feedback=round_feedback,
+    )
+
+
+def get_pim_mm_fallback_configs(m: int, n: int, k: int, ndpu: int = 0, lut_best=None) -> list:
+    if ndpu <= 0:
+        ndpu = _ndpu_budget()
+
+    best = lut_best
     if best is None:
-        ensure_lut_cache(m, n, k, ndpu)
-        best = get_best_config_lut(m, n, k, ndpu)
+        try:
+            ensure_lut_cache(m, n, k, ndpu)
+            best = get_best_config_lut(m, n, k, ndpu)
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(
+                f"[PIM autotune] LUT generation unavailable ({exc}); "
+                "falling back to default online config space",
+                flush=True,
+            )
 
     if best:
         return [triton.Config({
