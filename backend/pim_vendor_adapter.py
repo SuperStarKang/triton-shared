@@ -154,7 +154,7 @@ class CtypesVendorAdapter(BaseVendorAdapter):
 class MockVendorAdapter(BaseVendorAdapter):
     """Deterministic hardware-free adapter for PIMBackend tests."""
 
-    binary_id = "mock_gemm_int8_i32_v1"
+    binary_id = "mock_gemm_int8_i32"
 
     def __init__(self, package: VendorPackage):
         self.package = package
@@ -164,7 +164,6 @@ class MockVendorAdapter(BaseVendorAdapter):
 
     def query_capability(self) -> Dict[str, Any]:
         return {
-            "schema_version": 1,
             "vendor_id": self.package.vendor_id,
             "vendor_name": self.package.vendor,
             "max_workers": 2048,
@@ -237,11 +236,11 @@ class MockVendorAdapter(BaseVendorAdapter):
         }
 
     def adapter_hash(self) -> str:
-        return "mock-adapter-v1"
+        return "mock-adapter"
 
     def binary_hash(self, binary_path: str) -> str:
         del binary_path
-        return "mock-binary-v1"
+        return "mock-binary"
 
 
 def load_vendor_adapter(package: VendorPackage) -> BaseVendorAdapter:
@@ -255,7 +254,6 @@ def load_vendor_adapter(package: VendorPackage) -> BaseVendorAdapter:
 
 def _capability_to_dict(item: PIMCapability) -> Dict[str, Any]:
     return {
-        "schema_version": int(item.schema_version),
         "vendor_id": int(item.vendor_id),
         "vendor_name": decode_c_string(item.vendor_name),
         "max_workers": int(item.max_workers),

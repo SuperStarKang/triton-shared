@@ -101,7 +101,6 @@ def record_measured_configs(m: int, n: int, k: int, timings: dict) -> None:
         return
 
     disk_data = _load_disk_cache(m, n, k)
-    disk_data.setdefault("schema_version", 2)
     disk_data.setdefault("shape", {"M": m, "N": n, "K": k})
     measurements = disk_data.setdefault("measurements", {})
     for config, timing in timings.items():

@@ -6,9 +6,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict
 
 try:
-    from .pim_abi import PIMLaunchPlan, set_c_string
+    from .pim_abi import PIMLaunchPlan, dtype_to_abi, layout_to_mask, set_c_string
 except ImportError:
-    from pim_abi import PIMLaunchPlan, set_c_string  # type: ignore[no-redef]
+    from pim_abi import PIMLaunchPlan, dtype_to_abi, layout_to_mask, set_c_string  # type: ignore[no-redef]
 
 
 @dataclass(frozen=True)
@@ -61,6 +61,12 @@ class PIMCommonPlan:
         plan.tile_k = self.tile_k
         plan.worker_count = self.worker_count
         plan.tasklets_per_worker = self.tasklets_per_worker
+        plan.input_dtype = dtype_to_abi(self.input_dtype)
+        plan.weight_dtype = dtype_to_abi(self.weight_dtype)
+        plan.output_dtype = dtype_to_abi(self.output_dtype)
+        plan.input_layout = layout_to_mask(self.input_layout)
+        plan.weight_layout = layout_to_mask(self.weight_layout)
+        plan.output_layout = layout_to_mask(self.output_layout)
         set_c_string(plan, "binary_id", self.binary_id)
         return plan
 
@@ -124,7 +130,7 @@ class PIMCommonPlan:
             tile_n=int(kwargs["BLOCK_N"]),
             tile_k=int(kwargs["BLOCK_K"]),
             worker_count=int(kwargs["ACTIVE_DPUS"]),
-            tasklets_per_worker=tasklets_per_worker,
+            tasklets_per_worker=int(kwargs.get("TASKLETS_PER_WORKER", tasklets_per_worker)),
             vendor=vendor,
             vendor_id=vendor_id,
             binary_id=binary_id,

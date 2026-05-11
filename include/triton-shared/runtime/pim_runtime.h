@@ -2,8 +2,8 @@
 //
 // This header declares the single entry point that PimToRuntimeCallsPass
 // generates calls to.  The implementation (in the backend shared library)
-// is responsible for translating the flat arguments into a
-// triton_pim_kernel_launch() call and managing DPU context lifecycle.
+// is responsible for translating the flat arguments into a vendor-neutral
+// launch plan and delegating execution to the selected vendor adapter.
 //
 // Enum values must stay in sync with the TableGen definitions in
 // include/triton-shared/Dialect/PIM/IR/PIMDialect.td.
@@ -71,58 +71,23 @@ typedef enum {
 } PimWritebackMode;
 
 // ---------------------------------------------------------------------------
-// Per-call execution statistics  (pim_call_stats_t)
-//
-// Lifetime rules:
-//   - Pass a stack-allocated pim_call_stats_t* to triton_pim_matmul().
-//     The runtime fills all fields before returning.
-//   - vendor_stats is set by the runtime to &out_stats->vendor_data.upmem,
-//     which is embedded storage *inside* pim_call_stats_t itself.
-//     Its lifetime therefore matches the caller's pim_call_stats_t — no
-//     dangling pointer risk, no heap allocation, no manual free.
-//   - The runtime MUST NOT point vendor_stats at any local-scope (stack)
-//     variable of triton_pim_kernel_launch() or triton_pim_matmul().
-//     Doing so would produce a dangling pointer on return.
-//   - Passing nullptr for out_stats suppresses collection entirely.
+// Per-call execution statistics  (pim_call_stats_t).
+// Passing nullptr for out_stats suppresses collection entirely.
 // ---------------------------------------------------------------------------
 
-// UPMEM-specific extras — stored inline inside pim_call_stats_t.vendor_data.
 typedef struct {
-    uint32_t wave_count;      // number of DPU waves executed
-    uint64_t desc_bytes;      // task-descriptor transfer bytes
-    uint32_t b_unique_tiles;  // distinct B tiles transferred (dedup metric)
-} pim_upmem_stats_t;
-
-typedef struct {
-    // Common phases (all vendors fill these).
     double   total_ms;
     double   pack_ms;        // host-side pre-pack time
     double   h2d_ms;         // host → device transfer
     double   compute_ms;     // device kernel execution
     double   d2h_ms;         // device → host transfer
-    double   reduction_ms;   // partial-sum reduction (split-K)
+    double   scatter_ms;     // scatter/reduction or vendor-specific movement
 
-    // Data movement volume.
     uint64_t h2d_bytes;
     uint64_t d2h_bytes;
 
-    // Reuse effectiveness.
-    uint32_t b_reuse_hits;   // B tiles skipped due to dedup
-    uint32_t a_reuse_hits;   // A tiles shared via descriptor reuse
-
-    // Vendor identity.
-    uint32_t vendor_id;      // PIM_VENDOR_UPMEM (from pim_runtime_plan.h)
-
-    // Embedded vendor-specific storage (no heap, no dangling pointer).
-    // The runtime sets vendor_stats = &vendor_data.upmem after filling it.
-    union {
-        pim_upmem_stats_t upmem;
-        // Future vendors add their stats struct here.
-    } vendor_data;
-
-    // Convenience pointer into vendor_data (set by the runtime, not the caller).
-    // Always points to &this->vendor_data.<member>, never to external memory.
-    const void* vendor_stats;
+    uint32_t worker_count;
+    uint32_t waves;
 } pim_call_stats_t;
 
 // ---------------------------------------------------------------------------
@@ -139,14 +104,14 @@ void triton_pim_matmul(
     int64_t m,          // problem M dimension
     int64_t n,          // problem N dimension
     int64_t k,          // problem K dimension
-    int64_t tile_m,     // DPU tile rows
-    int64_t tile_n,     // DPU tile columns
-    int64_t tile_k,     // DPU tile K depth
+    int64_t tile_m,     // vendor worker tile rows
+    int64_t tile_n,     // vendor worker tile columns
+    int64_t tile_k,     // vendor worker tile K depth
     int32_t split_axis,    // PimSplitAxis
     int32_t reuse_policy,  // PimReusePolicy
     int32_t reduction,     // PimReductionStrategy
-    int32_t tasklets,      // tasklets per DPU
-    int32_t active_dpus,   // number of DPUs to activate
+    int32_t tasklets,      // tasklets or vendor worker lanes
+    int32_t active_dpus,   // compatibility name for worker_count
     int32_t kernel_variant, // PimKernelVariant
     int32_t pack_format,    // PimPackFormat
     int32_t accum_type,     // PimAccumType

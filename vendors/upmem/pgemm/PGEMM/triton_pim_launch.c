@@ -363,6 +363,13 @@ int triton_pim_kernel_launch(
   uint32_t* wave_b_bytes = NULL;
   uint32_t* wave_c_bytes = NULL;
   pim_task_desc_t* wave_desc_host = NULL;
+  uint32_t* unique_pid_n = NULL;
+  uint32_t* unique_b_offset = NULL;
+  uint32_t* task_b_slot = NULL;
+  uint32_t* unique_pid_m = NULL;
+  uint32_t* unique_a_offset = NULL;
+  uint32_t* task_a_slot = NULL;
+  uint32_t scratch_count = 0;
   uint64_t total_to_bytes_acc = 0;
   uint64_t total_from_bytes_acc = 0;
   uint64_t pack_bytes_acc = 0;   /* A+B data bytes packed (excl. args/desc) */
@@ -378,6 +385,16 @@ int triton_pim_kernel_launch(
 
   const uint64_t mram_budget = 64ull * 1024ull * 1024ull;
   const uint64_t mram_guard = 1ull * 1024ull * 1024ull;
+
+#define FREE_WAVE_SCRATCH()              \
+  do {                                    \
+    free(unique_pid_n);                   \
+    free(unique_b_offset);                \
+    free(task_b_slot);                    \
+    free(unique_pid_m);                   \
+    free(unique_a_offset);                \
+    free(task_a_slot);                    \
+  } while (0)
 
   if (!A || !B || !C || !dpu_binary_path || !plan) {
     return -1;
@@ -566,16 +583,26 @@ int triton_pim_kernel_launch(
   }
   wave_count = pim_ceil_div(max_tasks_per_dpu, max_tasks_wave);
 
-  input_args = (dpu_arguments_t*)calloc(g_nr_of_dpus, sizeof(dpu_arguments_t));
-  wave_task_counts = (uint32_t*)calloc(g_nr_of_dpus, sizeof(uint32_t));
-  wave_desc_bytes = (uint32_t*)calloc(g_nr_of_dpus, sizeof(uint32_t));
-  wave_a_bytes = (uint32_t*)calloc(g_nr_of_dpus, sizeof(uint32_t));
-  wave_b_bytes = (uint32_t*)calloc(g_nr_of_dpus, sizeof(uint32_t));
-  wave_c_bytes = (uint32_t*)calloc(g_nr_of_dpus, sizeof(uint32_t));
-  wave_desc_host = (pim_task_desc_t*)calloc((size_t)g_nr_of_dpus * (size_t)max_tasks_wave,
+  input_args = (dpu_arguments_t*)malloc((size_t)g_nr_of_dpus * sizeof(dpu_arguments_t));
+  wave_task_counts = (uint32_t*)malloc((size_t)g_nr_of_dpus * sizeof(uint32_t));
+  wave_desc_bytes = (uint32_t*)malloc((size_t)g_nr_of_dpus * sizeof(uint32_t));
+  wave_a_bytes = (uint32_t*)malloc((size_t)g_nr_of_dpus * sizeof(uint32_t));
+  wave_b_bytes = (uint32_t*)malloc((size_t)g_nr_of_dpus * sizeof(uint32_t));
+  wave_c_bytes = (uint32_t*)malloc((size_t)g_nr_of_dpus * sizeof(uint32_t));
+  wave_desc_host = (pim_task_desc_t*)malloc((size_t)g_nr_of_dpus *
+                                            (size_t)max_tasks_wave *
                                             sizeof(pim_task_desc_t));
+  scratch_count = (max_tasks_wave == 0) ? 1u : max_tasks_wave;
+  unique_pid_n = (uint32_t*)malloc((size_t)scratch_count * sizeof(uint32_t));
+  unique_b_offset = (uint32_t*)malloc((size_t)scratch_count * sizeof(uint32_t));
+  task_b_slot = (uint32_t*)malloc((size_t)scratch_count * sizeof(uint32_t));
+  unique_pid_m = (uint32_t*)malloc((size_t)scratch_count * sizeof(uint32_t));
+  unique_a_offset = (uint32_t*)malloc((size_t)scratch_count * sizeof(uint32_t));
+  task_a_slot = (uint32_t*)malloc((size_t)scratch_count * sizeof(uint32_t));
   if (!input_args || !wave_task_counts || !wave_desc_bytes || !wave_a_bytes ||
-      !wave_b_bytes || !wave_c_bytes || !wave_desc_host) {
+      !wave_b_bytes || !wave_c_bytes || !wave_desc_host ||
+      !unique_pid_n || !unique_b_offset || !task_b_slot ||
+      !unique_pid_m || !unique_a_offset || !task_a_slot) {
     free(dpu_task_counts);
     free(dpu_task_cursor);
     free(task_table);
@@ -586,6 +613,7 @@ int triton_pim_kernel_launch(
     free(wave_b_bytes);
     free(wave_c_bytes);
     free(wave_desc_host);
+    FREE_WAVE_SCRATCH();
     return -1;
   }
 
@@ -681,6 +709,7 @@ int triton_pim_kernel_launch(
         free(wave_b_bytes);
         free(wave_c_bytes);
         free(wave_desc_host);
+        FREE_WAVE_SCRATCH();
         return -1;
       }
       wave_a_bytes[i] = (uint32_t)a_bytes;
@@ -717,6 +746,7 @@ int triton_pim_kernel_launch(
       free(wave_b_bytes);
       free(wave_c_bytes);
       free(wave_desc_host);
+      FREE_WAVE_SCRATCH();
       return -1;
     }
 
@@ -733,10 +763,10 @@ int triton_pim_kernel_launch(
       c_xfer_len = 8;
     }
 
-    desc_xfer = (uint8_t*)calloc((size_t)g_nr_of_dpus, (size_t)desc_xfer_len);
-    A_xfer = (uint8_t*)calloc((size_t)g_nr_of_dpus, (size_t)a_xfer_len);
-    B_xfer = (uint8_t*)calloc((size_t)g_nr_of_dpus, (size_t)b_xfer_len);
-    C_recv = (uint8_t*)calloc((size_t)g_nr_of_dpus, (size_t)c_xfer_len);
+    desc_xfer = (uint8_t*)malloc((size_t)g_nr_of_dpus * (size_t)desc_xfer_len);
+    A_xfer = (uint8_t*)malloc((size_t)g_nr_of_dpus * (size_t)a_xfer_len);
+    B_xfer = (uint8_t*)malloc((size_t)g_nr_of_dpus * (size_t)b_xfer_len);
+    C_recv = (uint8_t*)malloc((size_t)g_nr_of_dpus * (size_t)c_xfer_len);
     if (!desc_xfer || !A_xfer || !B_xfer || !C_recv) {
       free(desc_xfer);
       free(A_xfer);
@@ -752,6 +782,7 @@ int triton_pim_kernel_launch(
       free(wave_b_bytes);
       free(wave_c_bytes);
       free(wave_desc_host);
+      FREE_WAVE_SCRATCH();
       return -1;
     }
 
@@ -777,25 +808,6 @@ int triton_pim_kernel_launch(
           uint8_t* dpu_desc = desc_xfer + (size_t)i * (size_t)desc_xfer_len;
           uint8_t* dpu_A = A_xfer + (size_t)i * (size_t)a_xfer_len;
           uint8_t* dpu_B = B_xfer + (size_t)i * (size_t)b_xfer_len;
-          uint32_t alloc_count = (count == 0) ? 1 : count;
-          uint32_t* unique_pid_n   = (uint32_t*)calloc((size_t)alloc_count, sizeof(uint32_t));
-          uint32_t* unique_b_offset = (uint32_t*)calloc((size_t)alloc_count, sizeof(uint32_t));
-          uint32_t* task_b_slot    = (uint32_t*)calloc((size_t)alloc_count, sizeof(uint32_t));
-          uint32_t* unique_pid_m   = (uint32_t*)calloc((size_t)alloc_count, sizeof(uint32_t));
-          uint32_t* unique_a_offset = (uint32_t*)calloc((size_t)alloc_count, sizeof(uint32_t));
-          uint32_t* task_a_slot    = (uint32_t*)calloc((size_t)alloc_count, sizeof(uint32_t));
-
-          if (!unique_pid_n || !unique_b_offset || !task_b_slot ||
-              !unique_pid_m || !unique_a_offset || !task_a_slot) {
-            free(unique_pid_n); free(unique_b_offset); free(task_b_slot);
-            free(unique_pid_m); free(unique_a_offset); free(task_a_slot);
-            free(desc_xfer); free(A_xfer); free(B_xfer); free(C_recv);
-            free(dpu_task_counts); free(dpu_task_cursor); free(task_table);
-            free(input_args); free(wave_task_counts); free(wave_desc_bytes);
-            free(wave_a_bytes); free(wave_b_bytes); free(wave_c_bytes);
-            free(wave_desc_host);
-            return -1;
-          }
 
           if (reuse_policy == PIM_REUSE_POLICY_REUSE_A) {
             /* Pass 1 (REUSE_A): pack unique A tiles; B will be packed per-task in pass 2. */
@@ -883,9 +895,6 @@ int triton_pim_kernel_launch(
             wave_desc_host[(size_t)i * (size_t)max_tasks_wave + (size_t)t] = desc;
             c_cur += desc.c_bytes;
           }
-
-          free(unique_pid_n); free(unique_b_offset); free(task_b_slot);
-          free(unique_pid_m); free(unique_a_offset); free(task_a_slot);
 
           input_args[i].nr_of_dpus      = g_nr_of_dpus;
           input_args[i].dpu_num         = i;
@@ -1062,6 +1071,8 @@ int triton_pim_kernel_launch(
   free(wave_b_bytes);
   free(wave_c_bytes);
   free(wave_desc_host);
+  FREE_WAVE_SCRATCH();
+#undef FREE_WAVE_SCRATCH
 
   if (out_stats) {
     out_stats->pack_ms      = phase_pack_ms;

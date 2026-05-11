@@ -1,0 +1,32 @@
+{
+  "binary_id": "aimx_gemm_int8_i32",
+  "op": "matmul",
+  "entry": "gemm_int8_i32.bin",
+  "dtypes": {
+    "A": "int8",
+    "B": "int8",
+    "C": "int32"
+  },
+  "layouts": {
+    "A": ["row_major"],
+    "B": ["row_major", "vendor_packed"],
+    "C": ["row_major"]
+  },
+  "tiling": {
+    "tile_m": { "min": 1, "max": 1024 },
+    "tile_n": { "min": 1, "max": 1024 },
+    "tile_k": { "min": 1, "max": 1024 }
+  },
+  "workers": {
+    "min": 1,
+    "max": 1,
+    "preferred": [1]
+  },
+  "tasklets_per_worker": {
+    "values": [1]
+  },
+  "memory_model": {
+    "requires_aligned_buffers": false,
+    "alignment_bytes": 1
+  }
+}

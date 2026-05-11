@@ -11,7 +11,7 @@
 //     i64 m, i64 n, i64 k,            -- problem dimensions
 //     i64 tile_m, i64 tile_n, i64 tile_k,
 //     i32 split_axis, i32 reuse_policy, i32 reduction,
-//     i32 tasklets, i32 active_dpus,
+//     i32 tasklets, i32 worker_count,
 //     i32 kernel_variant, i32 pack_format, i32 accum_type, i32 writeback_mode,
 //     i32 alignment, i32 group_m, i32 batch_count
 //   )
@@ -163,12 +163,13 @@ struct PimToRuntimeCallsPass
       if (tlEnv && *tlEnv) hwTasklets = (int32_t)atoi(tlEnv);
       Value tasklets = cI32(hwTasklets);
 
-      // active_dpus priority:
-      //   1. TRITON_PIM_ACTIVE_DPUS — set by PIMNativeAutotuner._bench() for the
-      //      current config being benchmarked.  This is the only env var baked as
-      //      a compile-time constant; compiler.py's hash includes it so the cache
-      //      is invalidated when it changes.
-      //   2. plan.active_dpus — explicit value from the MLIR plan attribute.
+      // worker_count priority:
+      //   1. TRITON_PIM_ACTIVE_DPUS — compatibility env var set by
+      //      PIMNativeAutotuner._bench() for the current config being
+      //      benchmarked.  This is the only env var baked as a compile-time
+      //      constant; compiler.py's hash includes it so the cache is
+      //      invalidated when it changes.
+      //   2. plan.active_dpus — compatibility field from the MLIR plan attr.
       //   3. 0 — pass through as-is when no concrete value was provided.
       //
       // TRITON_PIM_NDPU is intentionally NOT used here.  It bounds the compile-

@@ -1,6 +1,6 @@
 """Vendor-neutral PIM adapter ABI definitions.
 
-This module is the Python side of the PIM adapter ABI v1.  The common
+This module is the Python side of the PIM adapter contract.  The common
 Triton/PIM code uses these enums, bitmasks, and ctypes structs instead of
 vendor-specific names such as UPMEM DPU or AiMX channel.
 """
@@ -10,8 +10,6 @@ from __future__ import annotations
 import ctypes
 from typing import Dict, Iterable, List
 
-
-PIM_ABI_VERSION = 1
 
 PIM_DTYPE_INVALID = 0
 PIM_DTYPE_INT8 = 1
@@ -64,7 +62,6 @@ _MASK_TO_LAYOUT: Dict[int, str] = {
 
 class PIMCapability(ctypes.Structure):
     _fields_ = [
-        ("schema_version", ctypes.c_uint32),
         ("vendor_id", ctypes.c_uint32),
         ("vendor_name", ctypes.c_char * 64),
         ("max_workers", ctypes.c_uint32),
@@ -118,6 +115,12 @@ class PIMLaunchPlan(ctypes.Structure):
         ("tile_k", ctypes.c_int64),
         ("worker_count", ctypes.c_uint32),
         ("tasklets_per_worker", ctypes.c_uint32),
+        ("input_dtype", ctypes.c_uint32),
+        ("weight_dtype", ctypes.c_uint32),
+        ("output_dtype", ctypes.c_uint32),
+        ("input_layout", ctypes.c_uint32),
+        ("weight_layout", ctypes.c_uint32),
+        ("output_layout", ctypes.c_uint32),
         ("binary_id", ctypes.c_char * 128),
     ]
 

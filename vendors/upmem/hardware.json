@@ -1,0 +1,23 @@
+{
+  "parallelism": {
+    "unit_name": "worker",
+    "vendor_unit_name": "dpu",
+    "max_workers": 2048,
+    "worker_grouping": "independent"
+  },
+  "memory": {
+    "local_memory_bytes_per_worker": 65536,
+    "private_memory_bytes_per_worker": 67108864,
+    "alignment_bytes": 8,
+    "host_to_device_granularity_bytes": 8,
+    "device_to_host_granularity_bytes": 8
+  },
+  "execution": {
+    "max_tasklets_per_worker": 24,
+    "default_tasklets_per_worker": 16,
+    "supports_overlap": false
+  },
+  "supported_ops": ["matmul"],
+  "supported_dtypes": ["int8", "int32"],
+  "supported_layouts": ["row_major"]
+}

@@ -23,9 +23,6 @@ from triton.runtime.driver import driver
 from triton.runtime.jit import JITFunction
 
 
-_CACHE_VERSION = 1
-
-
 def load_best_config(
     fn: Any,
     tuning_key: Tuple[Any, ...],
@@ -74,8 +71,6 @@ def store_best_config(
     if p50_ms is not None:
         best_payload["p50_ms"] = p50_ms
     payload.update({
-        "schema_version": 2,
-        "cache_version": _CACHE_VERSION,
         "shape": shape,
         "cache_signature": _cache_signature(fn, tuning_key, shape, ndpu, target_metric),
         "tuning_key": _jsonable_tuple(tuning_key),
@@ -97,7 +92,6 @@ def _cache_signature(
 ) -> Dict[str, Any]:
     jit_fn = _unwrap_jit(fn)
     return {
-        "cache_version": _CACHE_VERSION,
         "triton_key": triton_key(),
         "target": str(driver.active.get_current_target()),
         "fn_cache_key": getattr(jit_fn, "cache_key", ""),

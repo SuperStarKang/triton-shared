@@ -75,8 +75,19 @@ def planner_enabled() -> bool:
     return os.getenv("TRITON_PIM_LLM_PLANNER", "").lower() in _TRUTHY
 
 
-def candidate_id(block_m: int, block_n: int, block_k: int, active_dpus: int) -> str:
-    return f"bm{block_m}_bn{block_n}_bk{block_k}_dpus{active_dpus}"
+def candidate_id(
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    worker_count: int,
+    tasklets_per_worker: int = 16,
+    binary_id: str = "",
+) -> str:
+    suffix = f"_{binary_id}" if binary_id else ""
+    return (
+        f"tm{tile_m}_tn{tile_n}_tk{tile_k}"
+        f"_workers{worker_count}_tasklets{tasklets_per_worker}{suffix}"
+    )
 
 
 def _read_int_env(name: str, default: int, minimum: int = 1) -> int:
@@ -104,21 +115,27 @@ def make_seed_candidates(
 ) -> List[Dict[str, Any]]:
     """Build deterministic baseline candidates for planner context only."""
     del k  # K is part of the request shape; seed enumeration uses tile_k.
+    binary = _binary_request()
+    binary_id = str(binary.get("binary_id", ""))
+    constraints = binary.get("constraints", {}) if isinstance(binary.get("constraints"), dict) else {}
+    tasklets = int(constraints.get("tasklets_per_worker_values", [16])[0]) if constraints.get("tasklets_per_worker_values") else 16
     seen: Set[str] = set()
     pool: List[Dict[str, Any]] = []
     for bm, bk, bn in block_sizes:
         total_tiles = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
         for dpus in dpu_candidates(ndpu, total_tiles):
-            cid = candidate_id(bm, bn, bk, dpus)
+            cid = candidate_id(bm, bn, bk, dpus, tasklets, binary_id)
             if cid in seen:
                 continue
             seen.add(cid)
             pool.append({
                 "id": cid,
-                "BLOCK_M": bm,
-                "BLOCK_N": bn,
-                "BLOCK_K": bk,
-                "ACTIVE_DPUS": dpus,
+                "tile_m": bm,
+                "tile_n": bn,
+                "tile_k": bk,
+                "worker_count": dpus,
+                "tasklets_per_worker": tasklets,
+                "binary_id": binary_id,
             })
     return pool
 
@@ -147,14 +164,14 @@ def _hardware_request(ndpu: int) -> Dict[str, Any]:
     backend_context = _backend_planner_context()
     if backend_context is not None:
         hardware = dict(backend_context["hardware"])
-        hardware["max_dpus"] = ndpu if backend_context["vendor"]["name"].upper() == "UPMEM" else hardware["max_workers"]
+        hardware["max_workers"] = min(int(hardware.get("max_workers", ndpu)), ndpu)
         return hardware
     return {
         "vendor": "UPMEM",
-        "max_dpus": ndpu,
-        "max_tasklets": UPMEM_PIM.max_tasklets,
-        "default_tasklets": UPMEM_PIM.default_tasklets,
-        "wram_bytes": UPMEM_PIM.wram_size_kb * 1024,
+        "max_workers": ndpu,
+        "max_tasklets_per_worker": UPMEM_PIM.max_tasklets,
+        "default_tasklets_per_worker": UPMEM_PIM.default_tasklets,
+        "worker_local_memory_bytes": UPMEM_PIM.wram_size_kb * 1024,
         "alignment_bytes": UPMEM_PIM.transfer_align_bytes,
     }
 
@@ -180,6 +197,13 @@ def _binary_request() -> Dict[str, Any]:
         "supported_dtype": {"A": "int8", "B": "int8", "C": "int32"},
         "compile_time_tasklets": UPMEM_PIM.default_tasklets,
     }
+
+
+def _binaries_request() -> List[Dict[str, Any]]:
+    backend_context = _backend_planner_context()
+    if backend_context is not None and isinstance(backend_context.get("binaries"), list):
+        return backend_context["binaries"]
+    return [_binary_request()]
 
 
 def _vendor_request() -> Optional[Dict[str, Any]]:
@@ -217,22 +241,27 @@ def _build_request(
     round_feedback: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     return {
-        "schema_version": 1,
         "planner_kind": "pim_tiling_topk",
         "op": "matmul",
         "target_metric": metric,
-        "shape": {"M": m, "N": n, "K": k},
-        "dtype": {"A": "int8", "B": "int8", "C": "int32"},
+        "problem": {
+            "M": m,
+            "N": n,
+            "K": k,
+            "dtype": DEFAULT_DTYPE,
+            "layout": DEFAULT_LAYOUT,
+        },
         "round": {"index": round_index, "total": total_rounds},
         "vendor": _vendor_request(),
         "hardware": _hardware_request(ndpu),
         "binary": _binary_request(),
+        "binaries": _binaries_request(),
         "optimization_menu": [
             "LLM generates top-k tiling candidates; autotune selects the final measured best",
-            "prefer enough independent tiles to saturate DPUs",
-            "avoid BLOCK_K values likely to exceed WRAM pressure",
-            "keep BLOCK_M/N/K power-of-two for Triton compatibility",
-            "keep ACTIVE_DPUS within the hardware DPU budget",
+            "prefer enough independent tiles to saturate the vendor worker budget",
+            "avoid tile_k values likely to exceed local memory pressure",
+            "respect the selected binary constraints before proposing candidates",
+            "keep worker_count within the hardware and binary limits",
             "use LUT history and seed candidates as hints, not hard constraints",
         ],
         "seed_candidates": seed_candidates,
@@ -245,10 +274,9 @@ def _build_request(
         },
         "constraints": {
             "max_returned": max_returned,
-            "required_fields": ["BLOCK_M", "BLOCK_N", "BLOCK_K", "ACTIVE_DPUS"],
-            "block_values_must_be_power_of_two": True,
+            "required_fields": ["tile_m", "tile_n", "tile_k", "worker_count", "tasklets_per_worker", "binary_id"],
             "min_block_value": 1,
-            "max_active_dpus": ndpu,
+            "max_worker_count": ndpu,
         },
     }
 
@@ -287,17 +315,17 @@ def _lut_summary(m: int, n: int, k: int, ndpu: int, max_records: int = 16) -> Di
             if active_dpus > ndpu:
                 continue
             records.append({
-                "BLOCK_M": bm,
-                "BLOCK_N": bn,
-                "BLOCK_K": bk,
-                "ACTIVE_DPUS": active_dpus,
+                "tile_m": bm,
+                "tile_n": bn,
+                "tile_k": bk,
+                "worker_count": active_dpus,
                 "latency_ms": total_ms,
                 "pack_ms": candidate.get("pack_ms"),
                 "h2d_ms": candidate.get("h2d_ms"),
                 "compute_ms": candidate.get("compute_ms"),
                 "d2h_ms": candidate.get("d2h_ms"),
                 "scatter_ms": candidate.get("scatter_ms"),
-                "tasks_per_dpu": candidate.get("tasks_per_dpu"),
+                "tasks_per_worker": candidate.get("tasks_per_dpu"),
                 "waves": candidate.get("waves"),
             })
 
@@ -408,19 +436,32 @@ def _flatten_round_measurements(round_feedback: Optional[List[Dict[str, Any]]]) 
                 p50 = float(timing.get("p50", timing.get("value")))
             except (TypeError, ValueError):
                 continue
+            try:
+                tile_m = int(config.get("tile_m", config.get("BLOCK_M")))
+                tile_n = int(config.get("tile_n", config.get("BLOCK_N")))
+                tile_k = int(config.get("tile_k", config.get("BLOCK_K")))
+                worker_count = int(config.get("worker_count", config.get("ACTIVE_DPUS")))
+                tasklets = int(config.get("tasklets_per_worker", config.get("TASKLETS_PER_WORKER", 16)))
+                binary_id = str(config.get("binary_id", ""))
+            except (TypeError, ValueError):
+                continue
             cid = candidate_id(
-                int(config["BLOCK_M"]),
-                int(config["BLOCK_N"]),
-                int(config["BLOCK_K"]),
-                int(config["ACTIVE_DPUS"]),
+                tile_m,
+                tile_n,
+                tile_k,
+                worker_count,
+                tasklets,
+                binary_id,
             )
             record = {
                 "id": cid,
                 "config": {
-                    "BLOCK_M": int(config["BLOCK_M"]),
-                    "BLOCK_N": int(config["BLOCK_N"]),
-                    "BLOCK_K": int(config["BLOCK_K"]),
-                    "ACTIVE_DPUS": int(config["ACTIVE_DPUS"]),
+                    "tile_m": tile_m,
+                    "tile_n": tile_n,
+                    "tile_k": tile_k,
+                    "worker_count": worker_count,
+                    "tasklets_per_worker": tasklets,
+                    "binary_id": binary_id,
                 },
                 "p50_ms": p50,
                 "p20_ms": timing.get("p20"),
@@ -442,7 +483,7 @@ def _bad_patterns(measurements: List[Dict[str, Any]], ndpu: int) -> List[str]:
     bad = [item for item in sorted_measurements if item["p50_ms"] >= bad_cutoff]
     patterns = []
 
-    small_bn = sorted({item["config"]["BLOCK_N"] for item in bad if item["config"]["BLOCK_N"] <= 16})
+    small_bn = sorted({item["config"]["tile_n"] for item in bad if item["config"]["tile_n"] <= 16})
     if small_bn:
         patterns.append(
             f"BN={small_bn} appeared in slow candidates; avoid very small N tiles unless needed for binary limits"
@@ -450,17 +491,17 @@ def _bad_patterns(measurements: List[Dict[str, Any]], ndpu: int) -> List[str]:
 
     high_dpu_bad = [
         item for item in bad
-        if item["config"]["ACTIVE_DPUS"] >= min(ndpu, 2048)
+        if item["config"]["worker_count"] >= min(ndpu, 2048)
     ]
     if high_dpu_bad:
         patterns.append(
-            f"ACTIVE_DPUS={min(ndpu, 2048)} did not guarantee lower latency; avoid max DPUs unless prior rounds show benefit"
+            f"worker_count={min(ndpu, 2048)} did not guarantee lower latency; avoid max workers unless prior rounds show benefit"
         )
 
     by_shape: Dict[Tuple[int, int, int], List[Dict[str, Any]]] = {}
     for item in sorted_measurements:
         cfg = item["config"]
-        by_shape.setdefault((cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["BLOCK_K"]), []).append(item)
+        by_shape.setdefault((cfg["tile_m"], cfg["tile_n"], cfg["tile_k"]), []).append(item)
     for (bm, bn, bk), items in by_shape.items():
         if len(items) < 2:
             continue
@@ -469,14 +510,15 @@ def _bad_patterns(measurements: List[Dict[str, Any]], ndpu: int) -> List[str]:
         slowest = items[-1]
         if slowest["p50_ms"] >= fastest["p50_ms"] * 1.15:
             patterns.append(
-                f"For BM={bm} BN={bn} BK={bk}, ACTIVE_DPUS={slowest['config']['ACTIVE_DPUS']} was slower than "
-                f"ACTIVE_DPUS={fastest['config']['ACTIVE_DPUS']}; prefer the faster DPU range"
+                f"For tile_m={bm} tile_n={bn} tile_k={bk}, "
+                f"worker_count={slowest['config']['worker_count']} was slower than "
+                f"worker_count={fastest['config']['worker_count']}; prefer the faster worker range"
             )
 
-    high_bk_bad = sorted({item["config"]["BLOCK_K"] for item in bad if item["config"]["BLOCK_K"] >= 256})
+    high_bk_bad = sorted({item["config"]["tile_k"] for item in bad if item["config"]["tile_k"] >= 256})
     if high_bk_bad:
         patterns.append(
-            f"BK={high_bk_bad} can be slow when paired with poor BN/DPUs; only keep it near measured winners"
+            f"tile_k={high_bk_bad} can be slow when paired with poor tile_n/worker_count; only keep it near measured winners"
         )
 
     return patterns[:6]
@@ -504,22 +546,23 @@ def supplement_with_neighbor_configs(
             continue
         seen.add(cid)
         result.append(triton.Config({
-            "BLOCK_M": candidate["BLOCK_M"],
-            "BLOCK_N": candidate["BLOCK_N"],
-            "BLOCK_K": candidate["BLOCK_K"],
-            "ACTIVE_DPUS": candidate["ACTIVE_DPUS"],
+            "BLOCK_M": candidate["tile_m"],
+            "BLOCK_N": candidate["tile_n"],
+            "BLOCK_K": candidate["tile_k"],
+            "ACTIVE_DPUS": candidate["worker_count"],
         }))
         if len(result) >= max_configs:
             break
     return result
 
 
-def _neighbor_candidates(measured: List[Dict[str, Any]], ndpu: int) -> List[Dict[str, int]]:
+def _neighbor_candidates(measured: List[Dict[str, Any]], ndpu: int) -> List[Dict[str, Any]]:
+    binary_id = str(_binary_request().get("binary_id", ""))
     if measured:
         bases = sorted(measured, key=lambda item: item["p50_ms"])[:3]
     else:
         bases = [{
-            "config": {"BLOCK_M": 128, "BLOCK_N": 32, "BLOCK_K": 128, "ACTIVE_DPUS": min(ndpu, 1024)}
+            "config": {"tile_m": 128, "tile_n": 32, "tile_k": 128, "worker_count": min(ndpu, 1024)}
         }]
 
     candidates = []
@@ -527,20 +570,22 @@ def _neighbor_candidates(measured: List[Dict[str, Any]], ndpu: int) -> List[Dict
     dpu_values = [value for value in (256, 512, 1024, 2048) if value <= ndpu]
     for base in bases:
         cfg = base["config"]
-        for bm in _nearby_power2(cfg["BLOCK_M"], 64, 256):
-            for bn in _nearby_power2(cfg["BLOCK_N"], 16, 64):
-                for bk in _nearby_power2(cfg["BLOCK_K"], 64, 256):
+        for bm in _nearby_power2(cfg["tile_m"], 64, 256):
+            for bn in _nearby_power2(cfg["tile_n"], 16, 64):
+                for bk in _nearby_power2(cfg["tile_k"], 64, 256):
                     for dpus in dpu_values:
-                        cid = candidate_id(bm, bn, bk, dpus)
+                        cid = candidate_id(bm, bn, bk, dpus, 16, binary_id)
                         if cid in seen:
                             continue
                         seen.add(cid)
                         candidates.append({
                             "id": cid,
-                            "BLOCK_M": bm,
-                            "BLOCK_N": bn,
-                            "BLOCK_K": bk,
-                            "ACTIVE_DPUS": dpus,
+                            "tile_m": bm,
+                            "tile_n": bn,
+                            "tile_k": bk,
+                            "worker_count": dpus,
+                            "tasklets_per_worker": 16,
+                            "binary_id": binary_id,
                         })
     return candidates
 
@@ -563,6 +608,8 @@ def _config_id_from_config(config: Any) -> str:
         int(kwargs["BLOCK_N"]),
         int(kwargs["BLOCK_K"]),
         int(kwargs["ACTIVE_DPUS"]),
+        int(kwargs.get("TASKLETS_PER_WORKER", kwargs.get("tasklets_per_worker", 16))),
+        str(kwargs.get("binary_id", "")),
     )
 
 
@@ -645,9 +692,6 @@ def _validate_response(
     ndpu: int,
     max_returned: int,
 ) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[str], Optional[str], Optional[str]]:
-    if response.get("schema_version") not in (1, 2):
-        return [], [], [], [], "planner_schema_version_mismatch", None
-
     candidates = response.get("candidates")
     if candidates is None and "selected_candidate_ids" in response:
         return [], [], [], [], "planner_returned_legacy_candidate_ids", _string_or_none(response.get("reason"))
@@ -666,7 +710,14 @@ def _validate_response(
             invalid_ids.append(invalid_id)
             continue
 
-        cid = candidate_id(parsed["BLOCK_M"], parsed["BLOCK_N"], parsed["BLOCK_K"], parsed["ACTIVE_DPUS"])
+        cid = candidate_id(
+            parsed["tile_m"],
+            parsed["tile_n"],
+            parsed["tile_k"],
+            parsed["worker_count"],
+            parsed["tasklets_per_worker"],
+            parsed.get("binary_id", ""),
+        )
         raw_ids.append(cid)
         invalid_reason = _candidate_invalid_reason(parsed, m, n, k, ndpu)
         if invalid_reason is not None:
@@ -688,42 +739,35 @@ def _validate_response(
     return valid_candidates, raw_ids, valid_ids, invalid_ids, None, _string_or_none(response.get("reason"))
 
 
-def _parse_candidate(item: Any) -> Tuple[Optional[Dict[str, int]], str]:
+def _parse_candidate(item: Any) -> Tuple[Optional[Dict[str, Any]], str]:
     if not isinstance(item, dict):
         return None, repr(item)
-    if any(key in item for key in ("tile_m", "tile_n", "tile_k", "worker_count")):
-        try:
-            active_dpus = int(item.get("worker_count", item.get("ACTIVE_DPUS")))
-            return {
-                "BLOCK_M": int(item.get("tile_m", item.get("BLOCK_M"))),
-                "BLOCK_N": int(item.get("tile_n", item.get("BLOCK_N"))),
-                "BLOCK_K": int(item.get("tile_k", item.get("BLOCK_K"))),
-                "ACTIVE_DPUS": active_dpus,
-            }, ""
-        except (TypeError, ValueError):
-            return None, f"{item!r}:missing_or_invalid_vendor_neutral_candidate"
-    parsed: Dict[str, int] = {}
-    for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "ACTIVE_DPUS"):
-        try:
-            parsed[key] = int(item[key])
-        except (KeyError, TypeError, ValueError):
-            return None, f"{item!r}:missing_or_invalid_{key}"
+    try:
+        worker_count = int(item.get("worker_count", item.get("ACTIVE_DPUS")))
+        parsed: Dict[str, Any] = {
+            "tile_m": int(item.get("tile_m", item.get("BLOCK_M"))),
+            "tile_n": int(item.get("tile_n", item.get("BLOCK_N"))),
+            "tile_k": int(item.get("tile_k", item.get("BLOCK_K"))),
+            "worker_count": worker_count,
+            "tasklets_per_worker": int(item.get("tasklets_per_worker", item.get("TASKLETS_PER_WORKER", 16))),
+            "binary_id": str(item.get("binary_id", "")),
+        }
+    except (TypeError, ValueError):
+        return None, f"{item!r}:missing_or_invalid_vendor_neutral_candidate"
+    if not parsed["binary_id"]:
+        binary = _binary_request()
+        parsed["binary_id"] = str(binary.get("binary_id", ""))
     return parsed, ""
 
 
-def _is_power_of_two(value: int) -> bool:
-    return value > 0 and (value & (value - 1)) == 0
-
-
-def _candidate_invalid_reason(candidate: Dict[str, int], m: int, n: int, k: int, ndpu: int) -> Optional[str]:
+def _candidate_invalid_reason(candidate: Dict[str, Any], m: int, n: int, k: int, ndpu: int) -> Optional[str]:
     del m, n, k  # Shape is provided for future WRAM/MRAM fit checks.
-    for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"):
-        if not _is_power_of_two(candidate[key]):
-            return f"{key}_not_power_of_two"
-    if candidate["ACTIVE_DPUS"] <= 0:
-        return "ACTIVE_DPUS_not_positive"
-    if candidate["ACTIVE_DPUS"] > ndpu:
-        return "ACTIVE_DPUS_exceeds_budget"
+    if candidate["worker_count"] <= 0:
+        return "worker_count_not_positive"
+    if candidate["worker_count"] > ndpu:
+        return "worker_count_exceeds_budget"
+    if candidate["tasklets_per_worker"] <= 0:
+        return "tasklets_per_worker_not_positive"
     return None
 
 
@@ -735,10 +779,10 @@ def _configs_from_candidates(candidates: Iterable[Dict[str, Any]]) -> List[Any]:
     configs = []
     for item in candidates:
         configs.append(triton.Config({
-            "BLOCK_M": int(item["BLOCK_M"]),
-            "BLOCK_N": int(item["BLOCK_N"]),
-            "BLOCK_K": int(item["BLOCK_K"]),
-            "ACTIVE_DPUS": int(item["ACTIVE_DPUS"]),
+            "BLOCK_M": int(item["tile_m"]),
+            "BLOCK_N": int(item["tile_n"]),
+            "BLOCK_K": int(item["tile_k"]),
+            "ACTIVE_DPUS": int(item["worker_count"]),
         }))
     return configs
 
@@ -868,6 +912,13 @@ def _config_kwargs(config: Optional[Any]) -> Optional[Dict[str, Any]]:
     kwargs = getattr(config, "kwargs", None)
     if kwargs is None:
         return None
+    if all(key in kwargs for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "ACTIVE_DPUS")):
+        return {
+            "tile_m": int(kwargs["BLOCK_M"]),
+            "tile_n": int(kwargs["BLOCK_N"]),
+            "tile_k": int(kwargs["BLOCK_K"]),
+            "worker_count": int(kwargs["ACTIVE_DPUS"]),
+        }
     return dict(kwargs)
 
 
@@ -951,7 +1002,6 @@ def _append_feedback_to_shape_cache(record: Dict[str, Any]) -> None:
         except Exception:
             payload = {}
 
-    payload.setdefault("schema_version", 2)
     payload.setdefault("shape", {"M": m, "N": n, "K": k})
     if record.get("rounds"):
         payload["rounds"] = record["rounds"]

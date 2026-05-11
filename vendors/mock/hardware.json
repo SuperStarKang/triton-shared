@@ -1,0 +1,20 @@
+{
+  "parallelism": {
+    "unit_name": "worker",
+    "max_workers": 2048,
+    "worker_grouping": "simulated"
+  },
+  "memory": {
+    "local_memory_bytes_per_worker": 65536,
+    "private_memory_bytes_per_worker": 536870912,
+    "alignment_bytes": 8
+  },
+  "execution": {
+    "max_tasklets_per_worker": 16,
+    "default_tasklets_per_worker": 16,
+    "supports_overlap": false
+  },
+  "supported_ops": ["matmul"],
+  "supported_dtypes": ["int8", "int32"],
+  "supported_layouts": ["row_major"]
+}

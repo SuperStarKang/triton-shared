@@ -7,8 +7,6 @@
 extern "C" {
 #endif
 
-#define PIM_ADAPTER_ABI_VERSION 1u
-
 typedef enum {
   PIM_DTYPE_INVALID = 0,
   PIM_DTYPE_INT8    = 1,
@@ -25,7 +23,6 @@ typedef enum {
 } pim_layout_mask_t;
 
 typedef struct {
-  uint32_t schema_version;
   uint32_t vendor_id;
   char vendor_name[64];
   uint32_t max_workers;
@@ -73,6 +70,12 @@ typedef struct {
   int64_t tile_k;
   uint32_t worker_count;
   uint32_t tasklets_per_worker;
+  uint32_t input_dtype;
+  uint32_t weight_dtype;
+  uint32_t output_dtype;
+  uint32_t input_layout;
+  uint32_t weight_layout;
+  uint32_t output_layout;
   char binary_id[128];
 } pim_launch_plan_t;
 

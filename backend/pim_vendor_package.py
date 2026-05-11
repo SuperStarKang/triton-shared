@@ -8,11 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-try:
-    from .pim_abi import PIM_ABI_VERSION
-except ImportError:
-    from pim_abi import PIM_ABI_VERSION  # type: ignore[no-redef]
-
 
 _ROOT = Path(__file__).resolve().parents[1]
 _VENDORS_ROOT = _ROOT / "vendors"
@@ -29,8 +24,9 @@ class VendorPackage:
     vendor: str
     vendor_id: int
     adapter_library: str
-    abi_version: int
     payload: Dict[str, Any]
+    hardware_metadata: Dict[str, Any]
+    binary_metadata: Dict[str, Dict[str, Any]]
 
     @property
     def adapter_path(self) -> Optional[Path]:
@@ -66,15 +62,11 @@ def load_vendor_package(vendor_root: str | os.PathLike[str] | None = None) -> Ve
     except Exception as exc:
         raise VendorPackageError(f"failed to read PIM vendor package {package_file}: {exc}") from exc
 
-    if int(payload.get("schema_version", 0)) != 1:
-        raise VendorPackageError(f"unsupported PIM vendor package schema: {payload.get('schema_version')}")
     adapter = payload.get("adapter")
+    if isinstance(adapter, str):
+        adapter = {"library": adapter}
     if not isinstance(adapter, dict):
         raise VendorPackageError("PIM vendor package is missing adapter metadata")
-    abi_version = int(adapter.get("abi_version", 0))
-    if abi_version != PIM_ABI_VERSION:
-        raise VendorPackageError(f"unsupported PIM adapter ABI version: {abi_version}")
-
     library = str(adapter.get("library", ""))
     if not library:
         raise VendorPackageError("PIM vendor package adapter.library is empty")
@@ -85,8 +77,9 @@ def load_vendor_package(vendor_root: str | os.PathLike[str] | None = None) -> Ve
         vendor=str(payload.get("vendor", "")),
         vendor_id=int(payload.get("vendor_id", 0)),
         adapter_library=library,
-        abi_version=abi_version,
         payload=payload,
+        hardware_metadata=_load_hardware_metadata(package_file.parent, payload),
+        binary_metadata=_load_binary_metadata(package_file.parent, payload),
     )
     if package.adapter_path is not None and not package.adapter_path.exists():
         legacy_upmem = package.vendor.upper() == "UPMEM" and (
@@ -95,3 +88,37 @@ def load_vendor_package(vendor_root: str | os.PathLike[str] | None = None) -> Ve
         if not legacy_upmem:
             raise VendorPackageError(f"PIM adapter library not found: {package.adapter_path}")
     return package
+
+
+def _load_hardware_metadata(root: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
+    hardware = payload.get("hardware", "hardware.json")
+    if not hardware:
+        return {}
+    path = root / str(hardware)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except Exception as exc:
+        raise VendorPackageError(f"failed to read PIM hardware metadata {path}: {exc}") from exc
+    return data if isinstance(data, dict) else {}
+
+
+def _load_binary_metadata(root: Path, payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    binary_root = root / str(payload.get("binaries", "binaries"))
+    if not binary_root.exists():
+        return {}
+    result: Dict[str, Dict[str, Any]] = {}
+    for path in sorted(binary_root.rglob("binary.json")):
+        try:
+            data = json.loads(path.read_text())
+        except Exception as exc:
+            raise VendorPackageError(f"failed to read PIM binary metadata {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            continue
+        binary_id = data.get("binary_id")
+        if binary_id:
+            item = dict(data)
+            item.setdefault("metadata_path", str(path))
+            result[str(binary_id)] = item
+    return result

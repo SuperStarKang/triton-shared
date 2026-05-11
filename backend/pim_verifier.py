@@ -48,6 +48,9 @@ class PlanVerifier:
         _check_range(errors, "tile_m", plan.tile_m, constraints["min_tile_m"], constraints["max_tile_m"])
         _check_range(errors, "tile_n", plan.tile_n, constraints["min_tile_n"], constraints["max_tile_n"])
         _check_range(errors, "tile_k", plan.tile_k, constraints["min_tile_k"], constraints["max_tile_k"])
+        _check_allowed(errors, "tile_m", plan.tile_m, constraints.get("tile_m_values"))
+        _check_allowed(errors, "tile_n", plan.tile_n, constraints.get("tile_n_values"))
+        _check_allowed(errors, "tile_k", plan.tile_k, constraints.get("tile_k_values"))
         if constraints.get("tile_m_power_of_two") and not is_power_of_two(plan.tile_m):
             errors.append("tile_m must be a power of two")
         if constraints.get("tile_n_power_of_two") and not is_power_of_two(plan.tile_n):
@@ -57,8 +60,10 @@ class PlanVerifier:
 
         max_workers = min(int(self.capability.get("max_workers", 0)), int(constraints["max_worker_count"]))
         _check_range(errors, "worker_count", plan.worker_count, constraints["min_worker_count"], max_workers)
+        _check_allowed(errors, "worker_count", plan.worker_count, constraints.get("worker_values"))
         if not tasklets_supported(int(constraints.get("supported_tasklets_mask", 0)), plan.tasklets_per_worker):
             errors.append(f"tasklets_per_worker unsupported: {plan.tasklets_per_worker}")
+        _check_allowed(errors, "tasklets_per_worker", plan.tasklets_per_worker, constraints.get("tasklets_per_worker_values"))
         max_tasklets = int(self.capability.get("max_tasklets_per_worker", 0))
         if max_tasklets and plan.tasklets_per_worker > max_tasklets:
             errors.append(f"tasklets_per_worker exceeds capability: {plan.tasklets_per_worker} > {max_tasklets}")
@@ -80,6 +85,14 @@ class PlanVerifier:
 def _check_range(errors: List[str], name: str, value: int, minimum: int, maximum: int) -> None:
     if int(value) < int(minimum) or int(value) > int(maximum):
         errors.append(f"{name} out of range: {value} not in [{minimum}, {maximum}]")
+
+
+def _check_allowed(errors: List[str], name: str, value: int, allowed: Any) -> None:
+    if not allowed:
+        return
+    allowed_values = {int(item) for item in allowed}
+    if int(value) not in allowed_values:
+        errors.append(f"{name} not in allowed values: {value} not in {sorted(allowed_values)}")
 
 
 def _estimate_local_memory(plan: PIMCommonPlan) -> int:

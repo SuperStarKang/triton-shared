@@ -37,10 +37,16 @@ class PIMBackend:
     def __init__(self, vendor_root: str | os.PathLike[str] | None = None, cache_dir: str | os.PathLike[str] | None = None):
         self.package: VendorPackage = load_vendor_package(vendor_root)
         self.adapter: BaseVendorAdapter = load_vendor_adapter(self.package)
-        self.capability = self.adapter.query_capability()
+        self.capability = _merge_capability_metadata(
+            self.adapter.query_capability(),
+            self.package.hardware_metadata,
+        )
         self.catalog = BinaryCatalog(self.adapter.query_binaries())
         self._constraints: Dict[str, Dict[str, Any]] = {
-            record.binary_id: self.adapter.query_constraints(record.binary_id) for record in self.catalog
+            record.binary_id: _merge_binary_constraints(
+                self.adapter.query_constraints(record.binary_id),
+                self.package.binary_metadata.get(record.binary_id, {}),
+            ) for record in self.catalog
         }
         self.verifier = PlanVerifier(self.capability, self.catalog, self._constraints)
         self.cache_root = Path(cache_dir or os.getenv("TRITON_PIM_CACHE_DIR") or _default_cache_root())
@@ -55,7 +61,10 @@ class PIMBackend:
 
     def get_constraints(self, binary_id: str) -> Dict[str, Any]:
         if binary_id not in self._constraints:
-            self._constraints[binary_id] = self.adapter.query_constraints(binary_id)
+            self._constraints[binary_id] = _merge_binary_constraints(
+                self.adapter.query_constraints(binary_id),
+                self.package.binary_metadata.get(binary_id, {}),
+            )
         return self._constraints[binary_id]
 
     def planner_context(
@@ -75,20 +84,30 @@ class PIMBackend:
                 "parallelism_unit": _parallelism_unit(self.package.vendor),
                 "worker_count_name": _worker_count_name(self.package.vendor),
             },
-            "hardware": {
+            "hardware": _compact_hardware_context({
                 "max_workers": self.capability["max_workers"],
                 "max_tasklets_per_worker": self.capability["max_tasklets_per_worker"],
                 "default_tasklets_per_worker": _default_tasklets(constraints, self.capability),
                 "worker_local_memory_bytes": self.capability["worker_local_memory_bytes"],
                 "worker_private_memory_bytes": self.capability["worker_private_memory_bytes"],
                 "alignment_bytes": self.capability["alignment_bytes"],
-            },
+                "metadata": self.package.hardware_metadata,
+            }),
             "binary": {
                 **binary.to_json(),
                 "dtype": dtype,
                 "layouts": layout,
                 "constraints": constraints,
+                "metadata": self.package.binary_metadata.get(binary.binary_id, {}),
             },
+            "binaries": [
+                {
+                    **record.to_json(),
+                    "constraints": self.get_constraints(record.binary_id),
+                    "metadata": self.package.binary_metadata.get(record.binary_id, {}),
+                }
+                for record in self.catalog
+            ],
         }
 
     def build_candidates(
@@ -107,9 +126,9 @@ class PIMBackend:
         tasklets = _default_tasklets(constraints, self.capability)
         candidates: List[PIMCommonPlan] = []
         seen = set()
-        for tm in _tile_values(constraints["min_tile_m"], constraints["max_tile_m"], constraints["tile_m_power_of_two"]):
-            for tn in _tile_values(constraints["min_tile_n"], constraints["max_tile_n"], constraints["tile_n_power_of_two"]):
-                for tk in _tile_values(constraints["min_tile_k"], constraints["max_tile_k"], constraints["tile_k_power_of_two"]):
+        for tm in _tile_values("tile_m", constraints):
+            for tn in _tile_values("tile_n", constraints):
+                for tk in _tile_values("tile_k", constraints):
                     total_tiles = math.ceil(shape["M"] / tm) * math.ceil(shape["N"] / tn)
                     for workers in _worker_values(constraints, self.capability, total_tiles):
                         plan = PIMCommonPlan(
@@ -182,7 +201,6 @@ class PIMBackend:
             raise PIMBackendError("PIM autotune produced no measured plan")
 
         payload = {
-            "schema_version": 3,
             "vendor": self.package.vendor,
             "vendor_id": self.package.vendor_id,
             "op": op,
@@ -282,7 +300,6 @@ class PIMBackend:
             raise PIMBackendError("PIM adapter benchmark produced no measured plan")
 
         payload = {
-            "schema_version": 3,
             "vendor": self.package.vendor,
             "vendor_id": self.package.vendor_id,
             "op": op,
@@ -351,7 +368,6 @@ class PIMBackend:
         target_metric: str,
     ) -> Dict[str, Any]:
         return {
-            "schema_version": 3,
             "vendor": self.package.vendor,
             "vendor_id": self.package.vendor_id,
             "adapter_hash": self.adapter.adapter_hash(),
@@ -381,15 +397,26 @@ def _read_int_env(name: str, default: int) -> int:
         return default
 
 
-def _tile_values(minimum: int, maximum: int, power_of_two: bool) -> List[int]:
+def _tile_values(name: str, constraints: Dict[str, Any]) -> List[int]:
+    values_key = f"{name}_values"
+    if values_key in constraints:
+        return [int(value) for value in constraints[values_key]]
+    minimum = int(constraints[f"min_{name}"])
+    maximum = int(constraints[f"max_{name}"])
+    power_of_two = bool(constraints.get(f"{name}_power_of_two"))
     base = [8, 16, 32, 64, 128, 256, 512, 1024]
     if not power_of_two:
         base.extend([24, 48, 96, 192, 384])
         base = sorted(set(base))
-    return [value for value in base if int(minimum) <= value <= int(maximum)]
+    return [value for value in base if minimum <= value <= maximum]
 
 
 def _worker_values(constraints: Dict[str, Any], capability: Dict[str, Any], total_tiles: int) -> List[int]:
+    if "worker_values" in constraints:
+        del total_tiles
+        maximum = int(capability["max_workers"])
+        values = [int(value) for value in constraints["worker_values"] if 1 <= int(value) <= maximum]
+        return values or [1]
     minimum = int(constraints["min_worker_count"])
     maximum = min(int(constraints["max_worker_count"]), int(capability["max_workers"]), max(1, total_tiles))
     powers = [2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1]
@@ -398,6 +425,9 @@ def _worker_values(constraints: Dict[str, Any], capability: Dict[str, Any], tota
 
 
 def _default_tasklets(constraints: Dict[str, Any], capability: Dict[str, Any]) -> int:
+    if "tasklets_per_worker_values" in constraints:
+        values = [int(value) for value in constraints["tasklets_per_worker_values"]]
+        return values[0] if values else 1
     preferred = min(16, int(capability.get("max_tasklets_per_worker", 16) or 16))
     if tasklets_supported(int(constraints.get("supported_tasklets_mask", 0)), preferred):
         return preferred
@@ -425,6 +455,67 @@ def _worker_count_name(vendor: str) -> str:
     if vendor.upper() == "UPMEM":
         return "ACTIVE_DPUS"
     return "worker_count"
+
+
+def _compact_hardware_context(hardware: Dict[str, Any]) -> Dict[str, Any]:
+    metadata = hardware.get("metadata")
+    if isinstance(metadata, dict):
+        result = dict(metadata)
+        result.update({key: value for key, value in hardware.items() if key != "metadata"})
+        return result
+    return hardware
+
+
+def _merge_capability_metadata(capability: Dict[str, Any], hardware_metadata: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(capability)
+    memory = hardware_metadata.get("memory", {}) if isinstance(hardware_metadata, dict) else {}
+    parallelism = hardware_metadata.get("parallelism", {}) if isinstance(hardware_metadata, dict) else {}
+    execution = hardware_metadata.get("execution", {}) if isinstance(hardware_metadata, dict) else {}
+    if isinstance(parallelism, dict):
+        result.setdefault("max_workers", parallelism.get("max_workers"))
+    if isinstance(execution, dict):
+        result.setdefault("max_tasklets_per_worker", execution.get("max_tasklets_per_worker"))
+    if isinstance(memory, dict):
+        result.setdefault("worker_local_memory_bytes", memory.get("local_memory_bytes_per_worker"))
+        result.setdefault("worker_private_memory_bytes", memory.get("private_memory_bytes_per_worker"))
+        result.setdefault("alignment_bytes", memory.get("alignment_bytes"))
+    return result
+
+
+def _merge_binary_constraints(constraints: Dict[str, Any], metadata: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(constraints)
+    tiling = metadata.get("tiling", {}) if isinstance(metadata, dict) else {}
+    if isinstance(tiling, dict):
+        for axis in ("m", "n", "k"):
+            item = tiling.get(f"tile_{axis}", {})
+            if not isinstance(item, dict):
+                continue
+            values = item.get("values")
+            if isinstance(values, list) and values:
+                result[f"tile_{axis}_values"] = [int(value) for value in values]
+            if "min" in item:
+                result[f"min_tile_{axis}"] = int(item["min"])
+            if "max" in item:
+                result[f"max_tile_{axis}"] = int(item["max"])
+    workers = metadata.get("workers", {}) if isinstance(metadata, dict) else {}
+    if isinstance(workers, dict):
+        values = workers.get("values", workers.get("preferred"))
+        if isinstance(values, list) and values:
+            result["worker_values"] = [int(value) for value in values]
+        if "min" in workers:
+            result["min_worker_count"] = int(workers["min"])
+        if "max" in workers:
+            result["max_worker_count"] = int(workers["max"])
+    tasklets = metadata.get("tasklets_per_worker", {}) if isinstance(metadata, dict) else {}
+    if isinstance(tasklets, dict) and isinstance(tasklets.get("values"), list):
+        result["tasklets_per_worker_values"] = [int(value) for value in tasklets["values"]]
+    memory = metadata.get("memory_model", {}) if isinstance(metadata, dict) else {}
+    if isinstance(memory, dict):
+        if "requires_aligned_buffers" in memory:
+            result["requires_aligned_buffers"] = bool(memory["requires_aligned_buffers"])
+        if "alignment_bytes" in memory:
+            result["alignment_bytes"] = int(memory["alignment_bytes"])
+    return result
 
 
 def _load_json(path: Path) -> Dict[str, Any]:

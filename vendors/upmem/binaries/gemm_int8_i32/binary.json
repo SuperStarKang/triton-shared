@@ -1,0 +1,40 @@
+{
+  "binary_id": "upmem_gemm_int8_i32",
+  "op": "matmul",
+  "entry": "../pgemm/dpu/gemm_dpu_triton",
+  "dtypes": {
+    "A": "int8",
+    "B": "int8",
+    "C": "int32"
+  },
+  "layouts": {
+    "A": ["row_major"],
+    "B": ["row_major"],
+    "C": ["row_major"]
+  },
+  "tiling": {
+    "tile_m": { "min": 32, "max": 256, "values": [32, 64, 128, 256] },
+    "tile_n": { "min": 16, "max": 64, "values": [16, 32, 64] },
+    "tile_k": { "min": 64, "max": 256, "values": [64, 128, 256] }
+  },
+  "workers": {
+    "min": 1,
+    "max": 2048,
+    "preferred": [256, 512, 1024, 2048]
+  },
+  "tasklets_per_worker": {
+    "values": [16]
+  },
+  "memory_model": {
+    "requires_aligned_buffers": true,
+    "alignment_bytes": 8,
+    "input_tile_bytes_formula": "tile_m * tile_k * sizeof(A)",
+    "weight_tile_bytes_formula": "tile_k * tile_n * sizeof(B)",
+    "output_tile_bytes_formula": "tile_m * tile_n * sizeof(C)"
+  },
+  "performance_hints": {
+    "prefer_power_of_two_tiles": true,
+    "prefer_worker_saturation": true,
+    "penalize_large_tile_k_when_local_memory_tight": true
+  }
+}

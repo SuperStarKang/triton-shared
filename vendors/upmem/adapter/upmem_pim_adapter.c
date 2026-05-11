@@ -4,9 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define PIM_VENDOR_UPMEM 1u
-#define PIM_BINARY_ID "upmem_gemm_int8_i32_v1"
+#define PIM_BINARY_ID "upmem_gemm_int8_i32"
 #define PIM_DEFAULT_MAX_DPUS 2048u
 #define PIM_DEFAULT_TASKLETS 16u
 #define PIM_DEFAULT_ALIGNMENT 8u
@@ -93,20 +94,43 @@ static uint32_t env_u32(const char* name, uint32_t default_value) {
   return (uint32_t)value;
 }
 
+static int path_exists(const char* path) {
+  return path && path[0] && access(path, R_OK) == 0;
+}
+
 static void resolve_paths(const char* vendor_root) {
   const char* env_lib = getenv("TRITON_PIM_LIB");
   const char* env_binary = getenv("TRITON_PIM_DPU_BINARY");
   const char* root = vendor_root && vendor_root[0] ? vendor_root : ".";
+  const char* default_root = "/home/dlrkdals/Triton/triton_shared/vendors/upmem";
   set_string(g_vendor_root, sizeof(g_vendor_root), root);
   if (env_lib && env_lib[0]) {
     set_string(g_pgemm_lib_path, sizeof(g_pgemm_lib_path), env_lib);
+    if (!path_exists(g_pgemm_lib_path)) {
+      snprintf(g_pgemm_lib_path, sizeof(g_pgemm_lib_path), "%s/pgemm/lib/libPGEMM.so", root);
+    }
+    if (!path_exists(g_pgemm_lib_path)) {
+      snprintf(g_pgemm_lib_path, sizeof(g_pgemm_lib_path), "%s/pgemm/lib/libPGEMM.so", default_root);
+    }
   } else {
     snprintf(g_pgemm_lib_path, sizeof(g_pgemm_lib_path), "%s/pgemm/lib/libPGEMM.so", root);
+    if (!path_exists(g_pgemm_lib_path)) {
+      snprintf(g_pgemm_lib_path, sizeof(g_pgemm_lib_path), "%s/pgemm/lib/libPGEMM.so", default_root);
+    }
   }
   if (env_binary && env_binary[0]) {
     set_string(g_dpu_binary_path, sizeof(g_dpu_binary_path), env_binary);
+    if (!path_exists(g_dpu_binary_path)) {
+      snprintf(g_dpu_binary_path, sizeof(g_dpu_binary_path), "%s/pgemm/dpu/gemm_dpu_triton", root);
+    }
+    if (!path_exists(g_dpu_binary_path)) {
+      snprintf(g_dpu_binary_path, sizeof(g_dpu_binary_path), "%s/pgemm/dpu/gemm_dpu_triton", default_root);
+    }
   } else {
     snprintf(g_dpu_binary_path, sizeof(g_dpu_binary_path), "%s/pgemm/dpu/gemm_dpu_triton", root);
+    if (!path_exists(g_dpu_binary_path)) {
+      snprintf(g_dpu_binary_path, sizeof(g_dpu_binary_path), "%s/pgemm/dpu/gemm_dpu_triton", default_root);
+    }
   }
 }
 
@@ -142,7 +166,6 @@ int pim_adapter_init(const char* vendor_root) {
 int pim_adapter_query_capability(pim_capability_t* out) {
   if (!out) return -1;
   memset(out, 0, sizeof(*out));
-  out->schema_version = PIM_ADAPTER_ABI_VERSION;
   out->vendor_id = PIM_VENDOR_UPMEM;
   set_string(out->vendor_name, sizeof(out->vendor_name), "UPMEM");
   out->max_workers = env_u32("TRITON_PIM_NDPU", g_initialized_dpus ? g_initialized_dpus : PIM_DEFAULT_MAX_DPUS);

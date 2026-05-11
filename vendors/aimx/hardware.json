@@ -1,0 +1,21 @@
+{
+  "parallelism": {
+    "unit_name": "worker",
+    "vendor_unit_name": "compute_unit",
+    "max_workers": 1,
+    "worker_grouping": "vendor_defined"
+  },
+  "memory": {
+    "local_memory_bytes_per_worker": 0,
+    "private_memory_bytes_per_worker": 0,
+    "alignment_bytes": 1
+  },
+  "execution": {
+    "max_tasklets_per_worker": 1,
+    "default_tasklets_per_worker": 1,
+    "supports_overlap": false
+  },
+  "supported_ops": ["matmul"],
+  "supported_dtypes": ["int8", "int32"],
+  "supported_layouts": ["row_major", "vendor_packed"]
+}
