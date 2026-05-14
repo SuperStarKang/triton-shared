@@ -17,6 +17,7 @@ PIM_DTYPE_INT16 = 2
 PIM_DTYPE_INT32 = 3
 PIM_DTYPE_FP16 = 4
 PIM_DTYPE_FP32 = 5
+PIM_DTYPE_BF16 = 6
 
 PIM_LAYOUT_ROW_MAJOR = 1 << 0
 PIM_LAYOUT_COL_MAJOR = 1 << 1
@@ -36,6 +37,9 @@ _DTYPE_TO_ABI: Dict[str, int] = {
     "fp32": PIM_DTYPE_FP32,
     "float32": PIM_DTYPE_FP32,
     "torch.float32": PIM_DTYPE_FP32,
+    "bf16": PIM_DTYPE_BF16,
+    "bfloat16": PIM_DTYPE_BF16,
+    "torch.bfloat16": PIM_DTYPE_BF16,
 }
 
 _ABI_TO_DTYPE: Dict[int, str] = {
@@ -45,6 +49,7 @@ _ABI_TO_DTYPE: Dict[int, str] = {
     PIM_DTYPE_INT32: "int32",
     PIM_DTYPE_FP16: "fp16",
     PIM_DTYPE_FP32: "fp32",
+    PIM_DTYPE_BF16: "bf16",
 }
 
 _LAYOUT_TO_MASK: Dict[str, int] = {

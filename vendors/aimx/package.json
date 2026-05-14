@@ -2,7 +2,7 @@
   "package_name": "aimx-pim",
   "vendor": "AiMX",
   "vendor_id": 2,
-  "adapter": "libaimx_pim_adapter.so",
+  "adapter": "adapter/libaimx_pim_adapter.so",
   "hardware": "hardware.json",
   "binaries": "binaries"
 }

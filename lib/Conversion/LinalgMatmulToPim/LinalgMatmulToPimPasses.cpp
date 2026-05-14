@@ -253,9 +253,9 @@ struct LinalgMatmulToPimCandidatePass
     }
 
     // ----------------------------------------------------------------
-    // Step 2b: gate on i8 inputs — the UPMEM DPU runtime only supports
-    // integer (int8) matrix multiply.  Skip f32 / f16 / bf16 kernels so
-    // that they fall back to the normal CPU path without NaN corruption.
+    // Step 2b: accept i8, f32, and bf16 inputs.
+    // AiMX supports f32 and bf16 natively; UPMEM uses i8.
+    // Reject only unknown / unsupported element types.
     // ----------------------------------------------------------------
     {
       auto getInputElemType = [](Value v) -> Type {
@@ -265,11 +265,13 @@ struct LinalgMatmulToPimCandidatePass
         return {};
       };
       Type aElem = getInputElemType(matmul.getInputs()[0]);
-      if (!aElem || !aElem.isInteger(8)) {
+      bool supported = aElem && (aElem.isInteger(8) ||
+                                 aElem.isF32() ||
+                                 aElem.isBF16());
+      if (!supported) {
         LLVM_DEBUG(llvm::dbgs()
                    << "[linalg-matmul-to-pim-candidate] " << func.getName()
-                   << ": input element type is not i8 ("
-                   << (aElem ? "" : "unknown") << "), skipping\n");
+                   << ": unsupported input element type, skipping\n");
         return;
       }
     }

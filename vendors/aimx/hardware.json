@@ -16,6 +16,6 @@
     "supports_overlap": false
   },
   "supported_ops": ["matmul"],
-  "supported_dtypes": ["int8", "int32"],
+  "supported_dtypes": ["bf16", "fp32"],
   "supported_layouts": ["row_major", "vendor_packed"]
 }

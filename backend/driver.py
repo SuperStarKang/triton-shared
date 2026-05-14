@@ -164,7 +164,7 @@ static std::string _resolve_vendor_root() {
         std::string value(package);
         return _ends_with(value, "package.json") ? _dirname(value) : value;
     }
-    return "/home/dlrkdals/Triton/triton_shared/vendors/upmem";
+    return "/home/yonsei_park/kangmlee/Triton/triton_shared/vendors/upmem";
 }
 
 static std::string _resolve_adapter_path(const std::string& vendor_root) {
@@ -268,14 +268,38 @@ extern "C" void triton_pim_matmul(
     (void)reuse_policy;
     (void)reduction;
     (void)kernel_variant;
-    (void)pack_format;
-    (void)accum_type;
     (void)writeback_mode;
     (void)alignment;
     (void)group_m;
     (void)batch_count;
 
     if (!_load_pim_adapter()) return;
+
+    // Derive element dtypes from the plan fields that are already passed:
+    //   pack_format: NONE=1 (floating-point), INT8=2, INT4=3
+    //   accum_type:  INT32=1, FLOAT32=2
+    // PIM ABI dtype codes: INT8=1, INT32=3, FP32=5
+    uint32_t in_dtype, out_dtype;
+    if (pack_format == 2 || pack_format == 3) {
+        // integer packed input (UPMEM INT8/INT4)
+        in_dtype  = 1u;  // PIM_DTYPE_INT8
+        out_dtype = 3u;  // PIM_DTYPE_INT32
+    } else {
+        // floating-point input (AiMX FP32/BF16, pack_format NONE=1 or UNKNOWN=0)
+        in_dtype  = 5u;  // PIM_DTYPE_FP32
+        out_dtype = (accum_type == 1) ? 3u : 5u;  // INT32=1→dtype3, FLOAT32=2→dtype5
+    }
+
+    const char* dbg = getenv("TRITON_PIM_DEBUG");
+    if (dbg && dbg[0]) {
+        fprintf(stderr,
+            "[triton_pim_matmul] m=%lld n=%lld k=%lld "
+            "tile=%lld/%lld/%lld pack_fmt=%d accum_type=%d "
+            "in_dtype=%u out_dtype=%u\n",
+            (long long)m, (long long)n, (long long)k,
+            (long long)tile_m, (long long)tile_n, (long long)tile_k,
+            pack_format, accum_type, in_dtype, out_dtype);
+    }
 
     _pim_launch_plan_t plan;
     memset(&plan, 0, sizeof(plan));
@@ -287,9 +311,9 @@ extern "C" void triton_pim_matmul(
     plan.tile_k = tile_k;
     plan.worker_count = _env_u32("TRITON_PIM_WORKER_COUNT", _positive_or_default(active_dpus, 1));
     plan.tasklets_per_worker = _positive_or_default(tasklets, 16);
-    plan.input_dtype = 1u;
-    plan.weight_dtype = 1u;
-    plan.output_dtype = 3u;
+    plan.input_dtype  = in_dtype;
+    plan.weight_dtype = in_dtype;
+    plan.output_dtype = out_dtype;
     plan.input_layout = 1u;
     plan.weight_layout = 1u;
     plan.output_layout = 1u;

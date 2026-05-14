@@ -1,0 +1,32 @@
+{
+  "binary_id": "aimx_gemm_bf16_bf16",
+  "op": "matmul",
+  "entry": "aimxlib_internal",
+  "dtypes": {
+    "A": "bf16",
+    "B": "bf16",
+    "C": "bf16"
+  },
+  "layouts": {
+    "A": ["row_major"],
+    "B": ["row_major", "vendor_packed"],
+    "C": ["row_major"]
+  },
+  "tiling": {
+    "tile_m": { "min": 1, "max": 32768 },
+    "tile_n": { "min": 1, "max": 4096 },
+    "tile_k": { "min": 256, "max": 65536, "multiple": 256 }
+  },
+  "workers": {
+    "min": 1,
+    "max": 1,
+    "preferred": [1]
+  },
+  "tasklets_per_worker": {
+    "values": [1]
+  },
+  "memory_model": {
+    "requires_aligned_buffers": false,
+    "alignment_bytes": 1
+  }
+}

@@ -42,34 +42,40 @@ LLVM_TARGETS="Native;NVPTX;AMDGPU"
 mkdir -p "${LLVM_BUILD_DIR}"
 mkdir -p "${LLVM_INSTALL_DIR}"
 
-git clone https://github.com/llvm/llvm-project "${LLVM_SOURCE_DIR}"
+# git clone https://github.com/llvm/llvm-project "${LLVM_SOURCE_DIR}"
 
 LLVM_HASH=$(cat "${LLVM_HASH_FILE}")
 
 cd "${LLVM_SOURCE_DIR}"
-git checkout ${LLVM_HASH}
 
-# Cherry-pick the patch to resolve the OpenMP build error. An incorrect setting in openmp/runtime/src/CMakeLists.txt 
-# causes the generated omp-tools.h to be placed in Clang's include directory instead of OpenMP's, leading to a 
-# compilation failure when locating omp-tools.h.
-# More details are available at this link: https://github.com/llvm/llvm-project/commit/62ff9ac4c68f48c089528105259c68943ab176de
+# Skip git checkout/cherry-pick if already at the right commit with the patch applied.
+if git merge-base --is-ancestor 62ff9ac HEAD 2>/dev/null; then
+  print_info "Git setup already done, skipping checkout and cherry-pick."
+else
+  git checkout ${LLVM_HASH}
+  git reset --hard HEAD
 
-# TODO: remove this once the LLVM hash for the next LLVM->Triton merge beyond this commit is confirmed.
-if ! git merge-base --is-ancestor 62ff9ac HEAD; then
-  echo "cherry pick commit 62ff9ac to avoid OpenMP build failure"
-  git cherry-pick 62ff9ac
+  # Cherry-pick the patch to resolve the OpenMP build error. An incorrect setting in openmp/runtime/src/CMakeLists.txt
+  # causes the generated omp-tools.h to be placed in Clang's include directory instead of OpenMP's, leading to a
+  # compilation failure when locating omp-tools.h.
+  # More details are available at this link: https://github.com/llvm/llvm-project/commit/62ff9ac4c68f48c089528105259c68943ab176de
+
+  # TODO: remove this once the LLVM hash for the next LLVM->Triton merge beyond this commit is confirmed.
+  if ! git merge-base --is-ancestor 62ff9ac HEAD; then
+    echo "cherry pick commit 62ff9ac to avoid OpenMP build failure"
+    git cherry-pick 62ff9ac
+  fi
 fi
 
-export CXXFLAGS="-Wno-unused-command-line-argument $CXXFLAGS" 
-export CFLAGS="-Wno-unused-command-line-argument $CFLAGS" 
-
 cd "$LLVM_BUILD_DIR"
-cmake -GNinja -DCMAKE_BUILD_TYPE=Release        \
-  -DCMAKE_C_COMPILER=clang                      \
-  -DCMAKE_CXX_COMPILER=clang++                  \
-  -DCMAKE_INSTALL_PREFIX=$LLVM_INSTALL_DIR      \
-  -DLLVM_ENABLE_PROJECTS=$LLVM_PROJECTS         \
-  -DLLVM_TARGETS_TO_BUILD=$LLVM_TARGETS         \
+cmake -GNinja -DCMAKE_BUILD_TYPE=Release                                    \
+  -DCMAKE_C_COMPILER=clang                                                  \
+  -DCMAKE_CXX_COMPILER=clang++                                              \
+  -DCMAKE_INSTALL_PREFIX=$LLVM_INSTALL_DIR                                  \
+  -DLLVM_ENABLE_PROJECTS=$LLVM_PROJECTS                                     \
+  -DLLVM_TARGETS_TO_BUILD=$LLVM_TARGETS                                     \
+  -DCMAKE_CXX_FLAGS="-Wno-unused-command-line-argument -Wno-c2y-extensions" \
+  -DCMAKE_C_FLAGS="-Wno-unused-command-line-argument -Wno-c2y-extensions"   \
   $LLVM_SOURCE
 
 ninja -j$(nproc --all) -l$(nproc --all) || exit -1

@@ -1,11 +1,11 @@
 {
-  "binary_id": "aimx_gemm_int8_i32",
+  "binary_id": "aimx_gemm_f32_f32",
   "op": "matmul",
-  "entry": "gemm_int8_i32.bin",
+  "entry": "aimxlib_internal",
   "dtypes": {
-    "A": "int8",
-    "B": "int8",
-    "C": "int32"
+    "A": "fp32",
+    "B": "fp32",
+    "C": "fp32"
   },
   "layouts": {
     "A": ["row_major"],
@@ -13,9 +13,9 @@
     "C": ["row_major"]
   },
   "tiling": {
-    "tile_m": { "min": 1, "max": 1024 },
-    "tile_n": { "min": 1, "max": 1024 },
-    "tile_k": { "min": 1, "max": 1024 }
+    "tile_m": { "min": 1, "max": 32768 },
+    "tile_n": { "min": 1, "max": 4096 },
+    "tile_k": { "min": 256, "max": 65536, "multiple": 256 }
   },
   "workers": {
     "min": 1,

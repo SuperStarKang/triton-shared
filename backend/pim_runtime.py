@@ -2,11 +2,43 @@ import ctypes
 import os
 from pathlib import Path
 
+try:
+    from .pim_abi import (
+        PIMLaunchPlan,
+        PIMCallStats,
+        PIM_DTYPE_BF16,
+        PIM_DTYPE_FP32,
+        PIM_LAYOUT_ROW_MAJOR,
+        dtype_to_abi,
+        set_c_string,
+    )
+except ImportError:
+    from pim_abi import (  # type: ignore[no-redef]
+        PIMLaunchPlan,
+        PIMCallStats,
+        PIM_DTYPE_BF16,
+        PIM_DTYPE_FP32,
+        PIM_LAYOUT_ROW_MAJOR,
+        dtype_to_abi,
+        set_c_string,
+    )
+
 _LIB = None
 
 
 def _default_upmem_pgemm_root() -> Path:
     return Path(__file__).resolve().parents[1] / "vendors" / "upmem" / "pgemm"
+
+
+def _default_aimx_adapter_path() -> Path:
+    return (
+        Path(__file__).resolve().parents[1]
+        / "vendors" / "aimx" / "adapter" / "libaimx_pim_adapter.so"
+    )
+
+
+def _pim_vendor() -> str:
+    return os.getenv("TRITON_PIM_VENDOR", "upmem").lower()
 
 
 class PimCallStats(ctypes.Structure):
@@ -85,45 +117,98 @@ class PimRuntimePlan(ctypes.Structure):
         return p
 
 
+class PimAimxPlan(PIMLaunchPlan):
+    """PIMLaunchPlan subclass for AiMX — adds a make() factory matching PimRuntimePlan.make()."""
+
+    @staticmethod
+    def make(m, k, n, tile_m, tile_k, tile_n, binary_id,
+             input_dtype=PIM_DTYPE_BF16,
+             weight_dtype=PIM_DTYPE_BF16,
+             output_dtype=PIM_DTYPE_BF16,
+             input_layout=PIM_LAYOUT_ROW_MAJOR,
+             weight_layout=PIM_LAYOUT_ROW_MAJOR,
+             output_layout=PIM_LAYOUT_ROW_MAJOR):
+        p = PimAimxPlan()
+        p.m = m
+        p.n = n
+        p.k = k
+        p.tile_m = tile_m
+        p.tile_n = tile_n
+        p.tile_k = tile_k
+        p.worker_count = 1
+        p.tasklets_per_worker = 1
+        p.input_dtype = input_dtype
+        p.weight_dtype = weight_dtype
+        p.output_dtype = output_dtype
+        p.input_layout = input_layout
+        p.weight_layout = weight_layout
+        p.output_layout = output_layout
+        set_c_string(p, "binary_id", binary_id)
+        return p
+
+
 def _load_lib():
     global _LIB
     if _LIB is not None:
         return _LIB
-    lib_path = os.getenv(
-        "TRITON_PIM_LIB",
-        str(_default_upmem_pgemm_root() / "lib" / "libPGEMM.so"),
-    )
-    _LIB = ctypes.CDLL(lib_path)
-    _LIB.triton_pim_init.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
-    _LIB.triton_pim_init.restype = ctypes.c_int
-    _LIB.triton_pim_finalize.argtypes = []
-    _LIB.triton_pim_finalize.restype = None
-    _LIB.triton_pim_kernel_launch.argtypes = [
-        ctypes.c_void_p,                      # A
-        ctypes.c_void_p,                      # B
-        ctypes.c_void_p,                      # C
-        ctypes.c_uint32,                      # M
-        ctypes.c_uint32,                      # K
-        ctypes.c_uint32,                      # N
-        ctypes.c_uint32,                      # grid_m (0 = auto-compute)
-        ctypes.c_uint32,                      # grid_n (0 = auto-compute)
-        ctypes.c_char_p,                      # dpu_binary_path
-        ctypes.POINTER(PimRuntimePlan),       # plan
-        ctypes.c_void_p,                      # out_stats (NULL = skip)
-    ]
-    _LIB.triton_pim_kernel_launch.restype = ctypes.c_int
-
+    if _pim_vendor() == "aimx":
+        lib_path = os.getenv(
+            "TRITON_PIM_AIMX_ADAPTER",
+            str(_default_aimx_adapter_path()),
+        )
+        _LIB = ctypes.CDLL(lib_path)
+        _LIB.pim_adapter_init.argtypes = [ctypes.c_char_p]
+        _LIB.pim_adapter_init.restype = ctypes.c_int
+        _LIB.pim_adapter_finalize.argtypes = []
+        _LIB.pim_adapter_finalize.restype = None
+        _LIB.pim_adapter_launch_matmul.argtypes = [
+            ctypes.c_void_p,                    # a
+            ctypes.c_void_p,                    # b
+            ctypes.c_void_p,                    # c
+            ctypes.POINTER(PIMLaunchPlan),      # plan
+            ctypes.POINTER(PIMCallStats),       # out_stats (NULL = skip)
+        ]
+        _LIB.pim_adapter_launch_matmul.restype = ctypes.c_int
+    else:
+        lib_path = os.getenv(
+            "TRITON_PIM_LIB",
+            str(_default_upmem_pgemm_root() / "lib" / "libPGEMM.so"),
+        )
+        _LIB = ctypes.CDLL(lib_path)
+        _LIB.triton_pim_init.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+        _LIB.triton_pim_init.restype = ctypes.c_int
+        _LIB.triton_pim_finalize.argtypes = []
+        _LIB.triton_pim_finalize.restype = None
+        _LIB.triton_pim_kernel_launch.argtypes = [
+            ctypes.c_void_p,                      # A
+            ctypes.c_void_p,                      # B
+            ctypes.c_void_p,                      # C
+            ctypes.c_uint32,                      # M
+            ctypes.c_uint32,                      # K
+            ctypes.c_uint32,                      # N
+            ctypes.c_uint32,                      # grid_m (0 = auto-compute)
+            ctypes.c_uint32,                      # grid_n (0 = auto-compute)
+            ctypes.c_char_p,                      # dpu_binary_path
+            ctypes.POINTER(PimRuntimePlan),       # plan
+            ctypes.c_void_p,                      # out_stats (NULL = skip)
+        ]
+        _LIB.triton_pim_kernel_launch.restype = ctypes.c_int
     return _LIB
 
 
 def pim_init(dpu_binary_path, nr_of_dpus):
     lib = _load_lib()
+    if _pim_vendor() == "aimx":
+        return lib.pim_adapter_init(b"")
     return lib.triton_pim_init(dpu_binary_path.encode(), nr_of_dpus)
 
 
 def pim_finalize():
     lib = _load_lib()
-    lib.triton_pim_finalize()
+    if _pim_vendor() == "aimx":
+        lib.pim_adapter_finalize()
+    else:
+        lib.triton_pim_finalize()
 
 
 def pim_launch(
@@ -144,11 +229,39 @@ def pim_launch(
     pack_format=0,
     alignment=8,
 ):
-    """Call triton_pim_kernel_launch via the struct-based ABI.
+    """Dispatch matmul to the active PIM vendor.
 
-    The runtime uses plan.upmem.active_dpus directly for the launch.
+    UPMEM: calls triton_pim_kernel_launch via PimRuntimePlan.
+    AiMX:  calls pim_adapter_launch_matmul via PimAimxPlan.
     """
     lib = _load_lib()
+    if _pim_vendor() == "aimx":
+        dtype_str = os.getenv("TRITON_PIM_AIMX_DTYPE", "bf16")
+        dtype_val = dtype_to_abi(dtype_str)
+        binary_id = (
+            "aimx_gemm_bf16_bf16" if dtype_val == PIM_DTYPE_BF16
+            else "aimx_gemm_f32_f32"
+        )
+        plan = PimAimxPlan.make(
+            m=m, k=k, n=n,
+            tile_m=bm, tile_k=bk, tile_n=bn,
+            binary_id=binary_id,
+            input_dtype=dtype_val,
+            weight_dtype=dtype_val,
+            output_dtype=dtype_val,
+        )
+        stats = PIMCallStats()
+        ret = lib.pim_adapter_launch_matmul(
+            ctypes.c_void_p(a_ptr),
+            ctypes.c_void_p(b_ptr),
+            ctypes.c_void_p(c_ptr),
+            ctypes.byref(plan),
+            ctypes.byref(stats),
+        )
+        if ret != 0:
+            raise RuntimeError(f"pim_adapter_launch_matmul failed: {ret}")
+        return stats
+
     plan = PimRuntimePlan.make(
         tile_m=bm, tile_k=bk, tile_n=bn,
         active_dpus=active_dpus,
