@@ -210,6 +210,22 @@ static bool _load_pim_adapter() {
     return _pim_adapter_init(_pim_vendor_root.c_str()) == 0;
 }
 
+// launcher .so가 dlclose될 때 (Python 모듈 정리 단계에서) 어댑터를 명시적으로 해제한다.
+// dlclose를 생략하면 libaimxgemm.so / libpim.so의 thread_local 및 global destructor가
+// _dl_fini() 내부에서 glibc 정리 이후에 실행되어 segfault가 발생한다.
+__attribute__((destructor)) static void _pim_adapter_cleanup(void) {
+    if (!_pim_adapter_handle) return;
+    typedef void (*_finalize_fn_t)(void);
+    _finalize_fn_t finalize_fn =
+        (_finalize_fn_t)dlsym(_pim_adapter_handle, "pim_adapter_finalize");
+    if (finalize_fn) finalize_fn();
+    dlclose(_pim_adapter_handle);
+    _pim_adapter_handle          = nullptr;
+    _pim_adapter_init            = nullptr;
+    _pim_adapter_query_binaries  = nullptr;
+    _pim_adapter_launch_matmul   = nullptr;
+}
+
 static bool _select_binary_id(char* out, size_t out_size) {
     if (!out || out_size == 0) return false;
     if (_pim_binary_id[0]) {
